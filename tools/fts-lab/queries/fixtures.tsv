@@ -1,0 +1,26 @@
+# Judged queries for tests/fixtures/search-vault (used by tests/search.rs).
+# category	query	expected path substrings (| separated; !x = must not appear in top 10)	[filter SQL over d]
+exact	photon	Gauge Theories
+title	cosmology	Cosmology Without Tears
+props	astronomy	Cosmology Without Tears
+props	"filtro de gasóleo"	Cambio de bombilla
+phrase	"gauge symmetry"	Gauge Theories|!Cosmology
+sections	licitación señales	Propuesta Gullhaven
+stem-en	slept dreams	Organizing a Workshop
+stem-en	quantizing	Organizing a Workshop
+stem-en	elections voters	Satire and Elections
+stem-es	bombillas	Cambio de bombilla
+stem-es	licitaciones	Propuesta Gullhaven
+accent	gasoleo	Cambio de bombilla
+accent	nino	Inbox
+accent	contratacion	Propuesta Gullhaven
+precision	university	The University|!Cosmology
+precision	organs	!Organizing a Workshop
+boolean	physics -astronomy	Gauge Theories|!Cosmology
+boolean	galaxies OR guilds	Cosmology|The University
+prefix	cosmolog*	Cosmology Without Tears
+prefix	sycophan*	Satire and Elections
+typo	sycophnatic	Satire and Elections
+typo	gaueg symmetry	Gauge Theories
+filter	machines	Satire and Elections	contains(json_extract(d.props, '$.topics'), 'Humor')
+filter	universe	!Cosmology|!The University	contains(json_extract(d.props, '$.topics'), 'Humor')

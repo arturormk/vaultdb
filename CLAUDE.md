@@ -60,6 +60,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   - `tools/query-lab`: VaultDB SQL rewriter, SQLite vs DuckDB comparison and
     benchmarks (spike 2). DuckDB is behind `--features duckdb` because its C++
     build takes ~8.5 minutes; default builds and `cargo test` use SQLite only.
+  - `tools/fts-lab`: full-text search, SQLite FTS5 (incl. a custom Rust
+    tokenizer) vs Tantivy: judged-query evaluation and benchmarks (spike 3).
 - `tests/fixtures/`: committed fixture vaults with hard cases.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
