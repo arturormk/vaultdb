@@ -3,8 +3,8 @@
 Filesystem-native, Markdown-backed database service over an Obsidian-compatible vault.
 Core principle: **the vault is the database; everything else is derived infrastructure.**
 
-Project status: early design. No implementation language or engine chosen yet
-(see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5).
+Project status: early design and spikes. The proposed stack is a Rust core
+(`docs/CHOOSING-TECH-STACK.md`); see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5.
 
 ## Design documents
 
@@ -16,6 +16,11 @@ that line range:
 - `docs/BLUEPRINT_TOPICS.md`: concept/keyword → section lookup.
 - `docs/BLUEPRINT_REQUIREMENTS.md`: hard constraints (C1–C28), MVP list,
   acceptance tests, non-goals, open decisions, and the **decision log**.
+
+Tech-stack analysis and proposal: `docs/CHOOSING-TECH-STACK.md` (requirements R1–R22,
+per-ecosystem comparison, proposed Rust-core stack, first spikes).
+
+Spike reports (experiments that de-risk decisions): `docs/spikes/NN-*.md`.
 
 Cite the blueprint by section number (e.g. "§18.3"). Line numbers are hints that drift.
 
@@ -42,3 +47,20 @@ Check proposals against `BLUEPRINT_REQUIREMENTS.md` §1. Most often relevant:
 - MCP uses the same engine as every other interface (C19).
 - Development is empirical and incremental (§1, P32). Prefer integrating existing
   libraries over reinventing them (§32).
+
+## Code layout and commands
+
+Cargo workspace (Rust 2024 edition, MSRV 1.89):
+
+- `crates/vaultdb-frontmatter/`: lossless frontmatter parsing and self-verifying
+  surgical edits (spike 1).
+- `tools/`: experiment tools that are kept, e.g. `tools/fm-lab` (randomized edit
+  torture + `oracle.py` cross-check with ruamel.yaml). Each tool has a README.
+- `tests/fixtures/`: committed fixture vaults with hard cases.
+
+Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
+Python helpers run with `uv run --no-project --with <deps> python -I <script>`.
+
+`__test_vault/` is a local copy of a real Obsidian vault (git-ignored, never committed).
+Use it freely for experiments, including destructive ones, but final tests must use
+committed fixtures only.

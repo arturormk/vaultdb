@@ -27,3 +27,13 @@ Thumbs.db
 tmp/
 
 # Language-specific entries: add once the implementation language is chosen.
+
+# Rust build output
+target/
+
+# Local copy of a real vault for experiments (never committed)
+__test_vault/
+
+# Python
+__pycache__/
+.venv/

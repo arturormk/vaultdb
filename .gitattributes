@@ -1,0 +1,2 @@
+# Fixture files must stay byte-exact (CRLF, BOM, trailing spaces).
+tests/fixtures/** -text
