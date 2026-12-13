@@ -1,0 +1,29 @@
+# VaultDB operational files (derived indexes, caches, logs, locks, journals).
+# Rebuildable from the vault; never commit them. See BLUEPRINT §29.
+.vaultdb/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs and temporary files
+*.log
+*.tmp
+tmp/
+
+# Language-specific entries: add once the implementation language is chosen.
