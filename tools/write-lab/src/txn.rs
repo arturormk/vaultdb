@@ -2,11 +2,13 @@
 //!
 //! Layout inside the vault:
 //!
-//!     .vaultdb/locks/write.lock            vault-wide write lock (flock)
-//!     .vaultdb/transactions/<id>.journal   JSON lines: plan, "prepared", "committed"
-//!     <dir>/.vaultdb-<id>-<i>.tmp          temp beside each target (same directory,
-//!                                          so same filesystem; holds the new content
-//!                                          before the swap, the old one after)
+//! ```text
+//! .vaultdb/locks/write.lock            vault-wide write lock (flock)
+//! .vaultdb/transactions/<id>.journal   JSON lines: plan, "prepared", "committed"
+//! <dir>/.vaultdb-<id>-<i>.tmp          temp beside each target (same directory,
+//!                                      so same filesystem; holds the new content
+//!                                      before the swap, the old one after)
+//! ```
 //!
 //! Commit: lock → verify → journal plan → write + fsync temps → "prepared" →
 //! swap each file (RENAME_EXCHANGE; displaced content verified) → fsync dirs →

@@ -6,12 +6,8 @@
 //!     query-lab bench <vault> [--updates N] [--db-dir DIR]
 //!                                                 load time, DB size, update latency, query latency
 
-mod engines;
-mod funcs;
-mod rewrite;
-mod vault;
-
-use engines::{Cell, Engine, R};
+use query_lab::engines::{self, Cell, Engine, R};
+use query_lab::{rewrite, vault};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};

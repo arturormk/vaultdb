@@ -12,11 +12,7 @@
 //! Linux only (renameat2, inotify). Everything runs in a scratch directory
 //! (default: a temp dir) and never touches a vault unless given one.
 
-mod cas;
-mod fsx;
-mod probe;
-mod race;
-mod txn;
+use write_lab::{cas, fsx, probe, race, txn};
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};

@@ -36,6 +36,8 @@ $B hash-bench __test_vault
 
 `cargo test -p write-lab` runs the deterministic parts (`txn-crash`, `locks`).
 
+The crate is also a library (`src/lib.rs`), used by `mcp-lab`.
+
 ## Write strategies (`src/cas.rs`)
 
 All of them verify the expected revision (`blake3:<hex>`). They differ in what

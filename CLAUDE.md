@@ -66,6 +66,11 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
     strategies raced against external writers, multi-file transaction crash
     recovery, hashing cost (spike 4). Linux only. Run editor experiments outside
     `/tmp` (vim skips its backup-rename save there).
+  - `tools/mcp-lab`: VaultDB over MCP with `rmcp` (stdio and streamable HTTP)
+    plus a plain JSON API, all on one engine core; `client_check.py` drives it
+    with the official Python SDK (spike 5).
+  - `query-lab` and `write-lab` also build as libraries, so later spikes reuse
+    the engine and the verified writes instead of copying them.
 - `tests/fixtures/`: committed fixture vaults with hard cases.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.

@@ -2,7 +2,9 @@
 //!
 //! Users query the virtual relations as if every property were a column:
 //!
-//!     SELECT name, location FROM documents WHERE type = 'inventory-item' AND quantity > 1
+//! ```sql
+//! SELECT name, location FROM documents WHERE type = 'inventory-item' AND quantity > 1
+//! ```
 //!
 //! The rewriter:
 //! 1. accepts a single read-only `SELECT` (anything else is refused),
@@ -19,8 +21,8 @@
 //! rewritten SQL is the same for both engines.
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, InTarget, SelectItem,
-    SetExpr, Statement, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
+    SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
     visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
@@ -215,6 +217,27 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
     if !matches!(stmts[0], Statement::Query(_)) {
         return Err("only SELECT queries are allowed".into());
     }
+    // Result column names: remember what the user wrote for each unaliased
+    // top-level SELECT item, to name the column after it once rewritten.
+    let names: Vec<Option<(String, String)>> = top_projection(&mut stmts[0])
+        .map(|p| {
+            p.iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(e) => Some((
+                        e.to_string(),
+                        match e {
+                            Expr::Identifier(id) => id.value.clone(),
+                            Expr::CompoundIdentifier(ids) => {
+                                ids.last().map_or(e.to_string(), |i| i.value.clone())
+                            }
+                            _ => e.to_string(),
+                        },
+                    )),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut scope = Scope::default();
     if let ControlFlow::Break(e) = stmts.visit(&mut scope) {
         return Err(e);
@@ -316,12 +339,49 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
     if let Some(m) = err {
         return Err(m);
     }
+    if let Some(p) = top_projection(&mut stmts[0]) {
+        for (item, name) in p.iter_mut().zip(names) {
+            if let (SelectItem::UnnamedExpr(e), Some((original, name))) = (&*item, name)
+                && e.to_string() != original
+            {
+                *item = SelectItem::ExprWithAlias {
+                    expr: e.clone(),
+                    alias: Ident::with_quote('"', name),
+                };
+            }
+        }
+    }
     Ok(stmts[0].to_string())
+}
+
+/// The projection of a plain top-level SELECT (not UNION etc.).
+fn top_projection(stmt: &mut Statement) -> Option<&mut Vec<SelectItem>> {
+    match stmt {
+        Statement::Query(q) => match q.body.as_mut() {
+            SetExpr::Select(s) => Some(&mut s.projection),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::rewrite;
+
+    #[test]
+    fn result_columns_named_after_what_was_written() {
+        let out = rewrite(
+            "SELECT path, location, SUM(quantity), d.name, kind(tags) AS k FROM documents d GROUP BY path, location, d.name, tags",
+        )
+        .unwrap();
+        let select = out.split(" FROM ").next().unwrap();
+        assert!(select.starts_with("SELECT path, "), "{select}"); // system column untouched
+        assert!(select.contains(" AS \"location\""), "{select}");
+        assert!(select.contains(" AS \"SUM(quantity)\""), "{select}");
+        assert!(select.contains(" AS \"name\""), "{select}");
+        assert!(select.ends_with(" AS k"), "{select}"); // user alias kept
+    }
 
     #[test]
     fn properties_and_late_typing() {
@@ -331,7 +391,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "SELECT props ->> '$.\"name\"', props ->> '$.\"quantity\"' FROM documents \
+            "SELECT props ->> '$.\"name\"' AS \"name\", props ->> '$.\"quantity\"' AS \"quantity\" FROM documents \
              WHERE props ->> '$.\"type\"' = 'inventory-item' AND as_number(props ->> '$.\"quantity\"') > 1"
         );
     }

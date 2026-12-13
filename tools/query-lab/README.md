@@ -38,6 +38,8 @@ Functions: `as_number`, `as_bool`, `as_date`, `as_resistance(x, 'ohm'|'kohm'|'Mo
 
 ## Layout
 
+The crate is also a library (`src/lib.rs`), used by `mcp-lab`.
+
 - `rewrite.rs`: VaultDB SQL → engine SQL (`sqlparser-rs`).
 - `funcs.rs`: the conversion functions (pure Rust, unit-tested).
 - `engines.rs`: SQLite and DuckDB backends behind one `Engine` trait.

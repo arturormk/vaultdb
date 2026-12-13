@@ -41,6 +41,10 @@ pub trait Engine {
         self.update_many(&[doc])
     }
     fn query(&self, sql: &str) -> R<Vec<Vec<Cell>>>;
+    /// Result column names of a query (empty if the engine cannot tell).
+    fn columns(&self, _sql: &str) -> R<Vec<String>> {
+        Ok(vec![])
+    }
 }
 
 /// Documents get integer ids; property rows reference them. The user-facing
@@ -229,6 +233,11 @@ pub mod sqlite {
             }
             tx.commit()?;
             Ok(())
+        }
+
+        fn columns(&self, sql: &str) -> R<Vec<String>> {
+            let st = self.conn.prepare(sql)?;
+            Ok(st.column_names().map(String::from).collect())
         }
 
         fn query(&self, sql: &str) -> R<Vec<Vec<Cell>>> {

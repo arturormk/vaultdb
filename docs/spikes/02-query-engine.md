@@ -132,7 +132,8 @@ in columnar storage. For example, reindexing after a `git checkout` that touches
    **Open design question.**
 4. **Result column names need aliases.** An unaliased property in the SELECT list
    currently comes back named `props ->> '$."name"'`. The rewriter should alias it
-   to the property name. Small follow-up.
+   to the property name. Small follow-up. *(Done in spike 5: unaliased items the
+   rewriter changed are aliased to what was written, e.g. `type`, `SUM(quantity)`.)*
 5. **Property names containing quotes or backslashes** are refused for now; they
    need JSON-path escaping.
 6. **Discovery wants a summary table.** "Which properties exist, how often, with

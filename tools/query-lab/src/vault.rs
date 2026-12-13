@@ -170,6 +170,7 @@ pub fn read_vault(root: &Path) -> std::io::Result<Vec<Doc>> {
 pub struct Rng(pub u64);
 
 impl Rng {
+    #[allow(clippy::should_implement_trait)] // a seeded RNG, not an iterator
     pub fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
