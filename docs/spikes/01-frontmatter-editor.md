@@ -1,6 +1,6 @@
 # Spike 1: lossless frontmatter editing in Rust
 
-Date: 2026-12-13. Status: **succeeded**; decision proposed, not yet logged.
+Date: 2026-12-13. Status: **succeeded**; decision logged as **D1** in `BLUEPRINT_REQUIREMENTS.md` §6.
 Addresses: tech-stack risk #1 (`CHOOSING-TECH-STACK.md` §4.1, §7), blueprint §17, §33.3, constraints C9, C12, C14.
 
 ## Question
@@ -113,6 +113,6 @@ and keeps everything outside the edited property byte for byte. It is checked by
 self-verification, randomized edits over a real vault, and an independent YAML
 implementation. No Python helper is needed for frontmatter editing.
 
-**Proposed decision for the log:** frontmatter reading and editing in Rust with
+**Decision (logged as D1):** frontmatter reading and editing in Rust with
 `saphyr-parser` plus the `vaultdb-frontmatter` span editor, verifying every edit and
 refusing unsupported constructs.

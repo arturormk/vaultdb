@@ -54,8 +54,12 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 
 - `crates/vaultdb-frontmatter/`: lossless frontmatter parsing and self-verifying
   surgical edits (spike 1).
-- `tools/`: experiment tools that are kept, e.g. `tools/fm-lab` (randomized edit
-  torture + `oracle.py` cross-check with ruamel.yaml). Each tool has a README.
+- `tools/`: experiment tools that are kept. Each tool has a README.
+  - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
+    cross-check with ruamel.yaml (spike 1).
+  - `tools/query-lab`: VaultDB SQL rewriter, SQLite vs DuckDB comparison and
+    benchmarks (spike 2). DuckDB is behind `--features duckdb` because its C++
+    build takes ~8.5 minutes; default builds and `cargo test` use SQLite only.
 - `tests/fixtures/`: committed fixture vaults with hard cases.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.

@@ -85,15 +85,17 @@ a document-level security framework · a universal file-format extraction engine
 
 ## 5. Open decisions (§32, L1217–1234, plus scattered "remain open")
 
+Rows marked **→ Dn** are settled; see the decision log (§6).
+
 | Decision | Also discussed |
 |---|---|
-| Programming language | — |
-| Internal query engine (DuckDB? SQLite?) | §16, §33.1 |
-| Query language / dialect | §15 |
-| Relation layout & heterogeneous property representation | §15 (L551) |
+| Programming language | — · Rust core proposed in `CHOOSING-TECH-STACK.md`; D1 and D2 are Rust implementations |
+| Internal query engine (DuckDB? SQLite?) | §16, §33.1 · **→ D2: SQLite** |
+| Query language / dialect | §15 · **→ D2: VaultDB SQL rewritten with sqlparser-rs** (details still evolving) |
+| Relation layout & heterogeneous property representation | §15 (L551) · **→ D2** (first version) |
 | Full-text search engine | §11, §33.8 |
 | Markdown parsing library | §10, §33.4 |
-| YAML round-trip editing | §17, §33.3 |
+| YAML round-trip editing | §17, §33.3 · **→ D1** |
 | Write ops via SQL vs document API | §17 (L598) |
 | Relationship-indexing representation | §14 |
 | Content-hash algorithm | §7, §18.1 |
@@ -116,4 +118,5 @@ Record decisions here as they are made (date · decision · blueprint § · rati
 
 | Date | Decision | § | Notes |
 |---|---|---|---|
-| | | | |
+| 2026-12-13 | **D1.** Frontmatter is read and edited in Rust with `saphyr-parser` and the `vaultdb-frontmatter` span editor. Edits are single text splices inside the target property, verified by re-parsing; unsupported constructs (anchors, tags, duplicate keys, …) are refused rather than rewritten. | §9, §17, §33.3; C9, C12, C14 | [Spike 1](spikes/01-frontmatter-editor.md): ~250k randomized edits with zero verification failures; ruamel.yaml agrees on all results. No Python helper needed. |
+| 2026-12-13 | **D2.** The derived index uses SQLite (bundled `rusqlite`): properties stored as JSONB (scalars as text, late typing), one `property_rows` row per property and list item, FTS5 for text. Queries use a VaultDB SQL dialect rewritten with `sqlparser-rs` (properties as virtual columns, implicit late typing in unambiguous contexts, Rust conversion functions). The engine stays behind an internal interface. | §9.2, §15, §16, §22, §23, §33.1; C4, C27 | [Spike 2](spikes/02-query-engine.md): SQLite ~80× faster on per-document updates, FTS5 in the same transaction, 2.4 MB vs 53 MB binary; matches DuckDB on document queries up to 100k notes. DuckDB only wins on large analytical aggregates. Open: reporting failed conversions in aggregates; result column naming. |
