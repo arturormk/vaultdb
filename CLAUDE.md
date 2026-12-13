@@ -62,6 +62,10 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
     build takes ~8.5 minutes; default builds and `cargo test` use SQLite only.
   - `tools/fts-lab`: full-text search, SQLite FTS5 (incl. a custom Rust
     tokenizer) vs Tantivy: judged-query evaluation and benchmarks (spike 3).
+  - `tools/write-lab`: how editors save, `flock` semantics, verified-write
+    strategies raced against external writers, multi-file transaction crash
+    recovery, hashing cost (spike 4). Linux only. Run editor experiments outside
+    `/tmp` (vim skips its backup-rename save there).
 - `tests/fixtures/`: committed fixture vaults with hard cases.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
