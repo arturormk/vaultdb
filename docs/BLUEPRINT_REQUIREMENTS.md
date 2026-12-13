@@ -1,0 +1,119 @@
+# BLUEPRINT.md — Requirements digest
+
+Condensed, checkable extract of [`BLUEPRINT.md`](BLUEPRINT.md): hard constraints,
+MVP scope, acceptance tests, non-goals and open decisions. Paraphrased — consult
+the cited section (and line hint) for exact wording. The blueprint itself is
+descriptive, not a fixed spec (§1).
+
+## 1. Hard constraints ("must" / "must not")
+
+Things a design or implementation should never violate.
+
+| # | Constraint | § | Line |
+|---|---|---|---|
+| C1 | Internal DBs/indexes must never become authoritative; must be rebuildable from the vault. | 16 | 575–577 |
+| C2 | VaultDB must not become specific to inventory management (Wherzdat). | 4 | 122 |
+| C3 | Content hashes must not be treated as globally unique document IDs. | 7 | 201 |
+| C4 | Ambiguous/failed conversions must have well-defined behaviour and never silently mislead. | 9.2 | 303 |
+| C5 | Query execution should not depend on asking an AI to interpret each value; conversions deterministic. | 9.2 | 305–307 |
+| C6 | A missing required property must not make a valid Markdown doc inaccessible. | 9.3 | 317 |
+| C7 | Embedding/semantic indexes must remain derived. | 11 | 382 |
+| C8 | Annotations must not be auto-discarded when their source changes. | 13 | 460 |
+| C9 | Must respect the document as a human-authored artefact (lossless targeted edits). | 17 | 600–615 |
+| C10 | Must not require exclusive ownership of the vault. | 18 | 625 |
+| C11 | Retries must be bounded. | 18.2, 22 | 659, 829 |
+| C12 | Failed modification must be reported as failed; never masquerade as success. | 18.3 | 676–678 |
+| C13 | Conflict copies must not appear as normal records in queries; conflicts discoverable. | 18.3 | 672–674 |
+| C14 | Must not silently overwrite incompatible external modifications. | 36.6, P19 | 1375 |
+| C15 | VaultDB clients should not observe partially committed transactions. | 20 | 730 |
+| C16 | Interrupted transaction must not be treated as completed. | 36.7 | 1381 |
+| C17 | Must not assume Obsidian/external editors honour cooperative locks. | 21 | 779 |
+| C18 | A script's presence in the vault must not authorize its execution. | 24 | 892 |
+| C19 | MCP must not be a separate data subsystem; uses same query/modify/consistency paths. | 25 | 930–932 |
+| C20 | Do not blanket-exclude hidden directories from indexing. | 26 | 986 |
+| C21 | Discovering agent instructions does not grant authority to execute them. | 26 | 994 |
+| C22 | Confine access to the vault root; explicit symlink policy; no OS command execution via queries; protect operational files; localhost by default. | 27 | 1030–1037 |
+| C23 | Exactly one vault root per instance. | 28 | 1045 |
+| C24 | Operational files clearly identifiable and removable; user-authored files never treated as VaultDB-owned. | 29 | 1116–1126 |
+| C25 | Revision history must stay distinguishable from disposable indexes; VaultDB must not require it. | 30 | 1156–1158 |
+| C26 | Must not require Obsidian to be installed. | 2 | 37 |
+| C27 | No mandatory global schema; new properties need no migration. | 9 | 250–262 |
+| C28 | Consistency/recoverability over write throughput. | 20, P22 | 758 |
+
+## 2. Minimum usable implementation (§34, L1296–1310)
+
+1. Open a directory as a vault.
+2. Recursively discover files and directories.
+3. Parse YAML frontmatter.
+4. Parse relevant Markdown structure.
+5. Index filesystem metadata.
+6. Discover document properties dynamically.
+7. Structured queries.
+8. Full-text search.
+9. Retrieve documents and indexed info.
+10. Create and modify Markdown documents.
+11. Verify document revisions before modifying.
+12. Detect external filesystem changes.
+13. Refresh affected indexes.
+14. Programmatic interface.
+15. Initial MCP interface.
+
+Limitations in transactions, graph queries, extensions or conflict resolution are
+acceptable early, but must be stated explicitly where they affect consistency/recovery (L1312–1314).
+
+## 3. Acceptance tests (§36)
+
+| Test | Check |
+|---|---|
+| 36.1 Independence | Stop VaultDB → vault fully usable in Obsidian/editors. |
+| 36.2 Reconstruction | Delete derived indexes after clean shutdown → rebuilt on restart. |
+| 36.3 Portability | Copy vault to another machine → indexes without old DB. |
+| 36.4 Schema evolution | Add new frontmatter property → discovered and queryable, no migration. |
+| 36.5 External modification | External edit → eventually reflected in queries. |
+| 36.6 Conflict safety | Incompatible external change → op fails or well-defined merge. |
+| 36.7 Transaction recovery | Interrupted txn → recovery or explicit conflict, never silent success. |
+| 36.8 Extensibility | Domain interpretation added without changing stored docs. |
+| 36.9 Application independence | Wherzdat requirements don't specialize VaultDB. |
+| 36.10 Agent independence | Agent can query a vault not built for it. |
+
+## 4. Non-goals (§35, L1326–1335)
+
+Not: an Obsidian replacement · a proprietary storage format · a sync service ·
+a full VCS · a mandatory schema framework · an agent orchestration platform ·
+a replacement for every DB engine · a high-throughput distributed transactional DB ·
+a document-level security framework · a universal file-format extraction engine.
+
+## 5. Open decisions (§32, L1217–1234, plus scattered "remain open")
+
+| Decision | Also discussed |
+|---|---|
+| Programming language | — |
+| Internal query engine (DuckDB? SQLite?) | §16, §33.1 |
+| Query language / dialect | §15 |
+| Relation layout & heterogeneous property representation | §15 (L551) |
+| Full-text search engine | §11, §33.8 |
+| Markdown parsing library | §10, §33.4 |
+| YAML round-trip editing | §17, §33.3 |
+| Write ops via SQL vs document API | §17 (L598) |
+| Relationship-indexing representation | §14 |
+| Content-hash algorithm | §7, §18.1 |
+| Native locking abstraction | §19, §33.5 |
+| Transaction implementation | §20, §33.6 |
+| Filesystem-watching mechanism | §22, §33.7 |
+| Script execution env / extension architecture | §24 |
+| Representation of dirs/tags/collections in queries | §8 (L244) |
+| Programmatic API, network protocol, auth | §27 (L1041), §32 |
+| SDK availability | §32 |
+| MCP tool names/granularity/schemas | §25 (L928), §33.9 |
+| Operational dir inside vs outside vault | §29 |
+| Agent-instruction discovery convention | §26 |
+| Git integration model for history | §30 |
+| Deployment, packaging, supported OS/filesystems | §32 |
+
+## 6. Decision log
+
+Record decisions here as they are made (date · decision · blueprint § · rationale/link).
+
+| Date | Decision | § | Notes |
+|---|---|---|---|
+| | | | |
