@@ -1,8 +1,8 @@
 # Spike 4: Locking, safe writes and transaction recovery
 
 Date: 2026-12-13. Status: **concluded on Linux**; decision logged as **D4** in
-`BLUEPRINT_REQUIREMENTS.md` §6. Obsidian and VS Code are pending a manual check
-(see "Not covered").
+`BLUEPRINT_REQUIREMENTS.md` §6. Obsidian measured manually; VS Code still
+pending (see "Not covered").
 Addresses: tech-stack spike #3 (`CHOOSING-TECH-STACK.md` §7), requirement R11;
 blueprint §7, §18, §19, §20, §21, §29, §33.5, §33.6, §36.6, §36.7; constraints C12, C14.
 
@@ -41,6 +41,7 @@ Linux 6.8, btrfs on NVMe, Rust 1.99, release builds.
 
 | Program | How it saves | Lock held on the document afterwards |
 |---|---|---|
+| **Obsidian** (desktop, Linux; body text and Properties edits) | in place (`modify`, `close_write`; same inode) | still on the file |
 | vim, nvim (defaults) | **replaced**: old file renamed to `note.md~`, new file written, backup deleted | on the old inode (orphaned) |
 | vim `backupcopy=yes` | in place | still on the file |
 | sed -i, perl -pi, rsync, Python `os.replace` | **replaced**: temp file renamed over | orphaned |
@@ -58,6 +59,12 @@ Linux 6.8, btrfs on NVMe, Rust 1.99, release builds.
 - **Gotcha found on the way:** vim does not use its backup-rename save for files
   under `/tmp` (`backupskip`). Editor experiments must run outside `/tmp`, or they
   measure the wrong behaviour.
+- Obsidian was measured with `write-lab observe` while a person edited the note
+  (body text and the `qty` property): 9 autosaves in 35 s, roughly 2–3 s apart
+  while typing, each one an in-place write to the same inode, with no temp or
+  backup file. So VaultDB may read an Obsidian note mid-save; the revision check
+  then sees a mismatch and the write fails as a conflict, which is the intended
+  behaviour.
 - vim (not nvim, not Obsidian) creates `.note.md.swp` while a file is open. It is a
   "being edited" signal that VaultDB could surface, but not one to rely on.
 
@@ -271,10 +278,9 @@ Consequences for open decisions:
 
 ## Not covered (next steps)
 
-- **Obsidian and VS Code saves** (manual): run `write-lab observe <note>` and save
-  from each app. Both are Electron apps, and Node's `fs.writeFile` writes in place
-  (measured above), so in place is the expected result. It decides nothing:
-  verify-exchange is safe against both styles.
+- **VS Code saves** (manual): run `write-lab observe <note>` and save from VS Code.
+  Like Obsidian (measured: in place) it is an Electron app, so in place is
+  expected. It decides nothing: verify-exchange is safe against both styles.
 - **Windows, macOS, NFS/SMB, Syncthing, Git operations on many files**: not
   measured. The protocol depends on an atomic swap (or a backup-producing replace)
   and on `flock`-like lock files. Each needs a check before it is supported.
