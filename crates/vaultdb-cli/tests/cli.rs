@@ -452,6 +452,19 @@ fn body_edit_commands() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("line 1 is not a task"));
     let o = vaultdb(&vault, &["edit", note, r#"[{"op":"sett_task","line":3}]"#]);
     assert_eq!(o.status.code(), Some(2));
+    // By text, with a hint on stderr for a box ticked by replace_text.
+    let o = vaultdb(&vault, &["task", note, "B"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = vaultdb(
+        &vault,
+        &[
+            "edit",
+            note,
+            r#"{"op":"replace_text","old":"- [x] b","new":"- [ ] b"}"#,
+        ],
+    );
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("hint: edit 1 (replace_text)"));
     let o = vaultdb(&vault, &["task", note, "2", "--open"]);
     assert!(o.status.success());
     assert_eq!(

@@ -16,10 +16,15 @@ VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a da
 The files are the data; there is no fixed schema: frontmatter properties are discovered as \
 they are used. Start with vault_info to see which properties, folders and tags exist. Use \
 query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
-read one note, read_notes for several at once; grep only as a fallback, for regular expressions or exact punctuation. To see what a folder holds, query its notes with any summary-like property \
+read one note, read_notes for several at once; grep only as a fallback, for regular expressions or exact punctuation. \
+Prefer the specific tool or edit over a generic one even when a generic one (grep, text \
+replacement, rewriting a note) would also work: the specific ones keep notes intact and \
+need less text. Results may carry a `hint` when a specific tool would have served better; \
+follow it in later calls. To see what a folder holds, query its notes with any summary-like property \
 vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Projects' OR folder LIKE \
 'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
-file changes), edit_body (tasks, sections or exact text in the body; the rest of the note is \
+file changes), edit_body (set_task to tick a task by its text, append to add lines under a \
+heading, replace_section, and replace_text only as a last resort; the rest of the note is \
 kept), create_note, and replace_note only to rewrite a whole note. Every change to an existing note needs the \
 revision from read_note; a conflict means the note changed since: read it again before \
 retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
@@ -236,16 +241,18 @@ impl VaultMcp {
     }
 
     #[tool(
-        description = "Change part of a note's body without rewriting the rest: mark a task \
-                       done or open (set_task, by line), add lines to the end of a section \
-                       (append, by heading) or of the note, replace the text under a heading \
-                       (replace_section), or replace text that occurs exactly once \
-                       (replace_text). Several edits go in one call and are applied together; \
-                       line numbers and headings refer to the note as read. Frontmatter is \
-                       never changed (use update_properties). Needs the revision from \
-                       read_note; if the note changed since, nothing is written and the call \
-                       fails with a conflict. Returns the new revision and the lines each \
-                       edit wrote.",
+        description = "Change part of a note's body without rewriting the rest. Use the \
+                       edit that says what you mean: set_task ticks or unticks a task found \
+                       by its text (no line numbers needed); append adds lines at the end of \
+                       a section (by heading) or of the note; replace_section replaces the \
+                       text under a heading. replace_text (exact text that occurs once) is \
+                       the last resort, for changes inside a sentence. Several edits go in \
+                       one call and are applied together; line numbers and headings refer \
+                       to the note as read. Frontmatter is never changed (use \
+                       update_properties). Needs the revision from read_note; if the note \
+                       changed since, nothing is written and the call fails with a \
+                       conflict. Returns the new revision, the lines each edit wrote, and \
+                       hints when a more specific edit would have been better.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,

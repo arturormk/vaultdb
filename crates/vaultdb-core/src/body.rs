@@ -37,8 +37,14 @@ pub struct Target {
 pub enum BodyEdit {
     /// Replace a piece of the body that occurs exactly once.
     ReplaceText { old: String, new: String },
-    /// Mark the task on this line done (`[x]`) or open (`[ ]`).
-    SetTask { line: usize, done: bool },
+    /// Mark a task done (`[x]`) or open (`[ ]`), found by its text (exactly,
+    /// then ignoring case and spacing, then as a unique part of one task's
+    /// text), by its line, or both (they must agree).
+    SetTask {
+        text: Option<String>,
+        line: Option<usize>,
+        done: bool,
+    },
     /// Add lines after the last non-blank line of a section's own text (up to
     /// its first subheading), or of the whole note when `target` is `None`.
     Append {
@@ -79,6 +85,9 @@ pub struct Applied {
     pub content: String,
     /// One range per edit, in the order given.
     pub ranges: Vec<LineRange>,
+    /// Advice for next time: an edit that worked but that a more specific
+    /// edit does more safely (agents default to generic text replacement).
+    pub hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -176,6 +185,7 @@ struct Splice {
     section_level: Option<u8>,
     /// Task line to check afterwards, and whether it must be done.
     task: Option<bool>,
+    hint: Option<String>,
 }
 
 fn split_level(h: &str) -> (Option<u8>, &str) {
@@ -274,6 +284,159 @@ fn occurrences(hay: &str, needle: &str) -> Vec<usize> {
     out
 }
 
+/// Text of a task as written: `- [ ] call Ana` → `call Ana`; other text as is.
+fn task_text(s: &str) -> &str {
+    let t = s.trim();
+    match box_at(t) {
+        Some(i) => t[i..].split_once(']').map_or(t, |(_, r)| r.trim()),
+        None => t,
+    }
+}
+
+/// Byte offset of the status character of a task line (`- [ ] …`, `1. [x] …`,
+/// `> - [ ] …`), if it looks like one.
+fn box_at(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'>') {
+        i += 1;
+    }
+    if i < b.len() && matches!(b[i], b'-' | b'*' | b'+') {
+        i += 1;
+    } else {
+        let d = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == d || i >= b.len() || !matches!(b[i], b'.' | b')') {
+            return None;
+        }
+        i += 1;
+    }
+    let ws = i;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i == ws || i >= b.len() || b[i] != b'[' {
+        return None;
+    }
+    let c = line[i + 1..].chars().next()?;
+    line[i + 1 + c.len_utf8()..]
+        .starts_with(']')
+        .then_some(i + 1)
+}
+
+fn find_task(d: &Doc, text: Option<&str>, line: Option<usize>) -> Result<usize, String> {
+    let tasks = &d.note.tasks;
+    let show = |ls: &[usize]| -> String {
+        ls.iter()
+            .take(10)
+            .map(|l| {
+                let t = tasks.iter().find(|t| t.line == *l).map_or("", |t| &t.text);
+                format!("line {l}: {t:?}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    if let Some(line) = line {
+        let Some(t) = tasks.iter().find(|t| t.line == line) else {
+            let mut near: Vec<usize> = tasks.iter().map(|t| t.line).collect();
+            near.sort_by_key(|l| l.abs_diff(line));
+            near.truncate(3);
+            near.sort();
+            return Err(if near.is_empty() {
+                format!("line {line} is not a task, and the note has no tasks")
+            } else {
+                format!("line {line} is not a task; tasks nearby: {}", show(&near))
+            });
+        };
+        if let Some(want) = text
+            && !fold(&t.text).contains(&fold(task_text(want)))
+        {
+            return Err(format!(
+                "the task on line {line} is {:?}, not {:?}",
+                t.text,
+                task_text(want)
+            ));
+        }
+        return Ok(line);
+    }
+    let Some(want) = text.map(task_text).filter(|t| !t.is_empty()) else {
+        return Err("give the task's `text` (or its `line`)".into());
+    };
+    let f = fold(want);
+    let tiers: [&dyn Fn(&str) -> bool; 3] = [
+        &|t: &str| t.trim() == want,
+        &|t: &str| fold(t) == f,
+        &|t: &str| fold(t).contains(&f),
+    ];
+    for tier in tiers {
+        let found: Vec<usize> = tasks
+            .iter()
+            .filter(|t| tier(&t.text))
+            .map(|t| t.line)
+            .collect();
+        match found.as_slice() {
+            [] => continue,
+            [l] => return Ok(*l),
+            many => {
+                return Err(format!(
+                    "{} tasks match {want:?} ({}): give more of the text, or `line`",
+                    many.len(),
+                    show(many)
+                ));
+            }
+        }
+    }
+    Err(if tasks.is_empty() {
+        format!("no task matches {want:?}: the note has no tasks")
+    } else {
+        let all: Vec<usize> = tasks.iter().map(|t| t.line).collect();
+        format!("no task matches {want:?}; the note's tasks: {}", show(&all))
+    })
+}
+
+/// A replace_text that a more specific edit does better.
+fn replace_hint(old: &str, new: &str) -> Option<String> {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let boxes_only = o.len() == n.len()
+        && o != n
+        && o.iter().zip(&n).all(|(a, b)| {
+            a == b
+                || match (box_at(a), box_at(b)) {
+                    (Some(i), Some(j)) if i == j => {
+                        let skip = |s: &str| s[i..].chars().next().map_or(0, char::len_utf8);
+                        a[..i] == b[..j] && a[i + skip(a)..] == b[j + skip(b)..]
+                    }
+                    _ => false,
+                }
+        });
+    if boxes_only {
+        let first = o
+            .iter()
+            .zip(&n)
+            .find(|(a, b)| a != b)
+            .map_or("", |(a, _)| task_text(a));
+        return Some(format!(
+            "this only ticked or unticked task boxes: next time use set_task with the \
+             task's text, e.g. {{\"op\": \"set_task\", \"text\": {first:?}}}; it changes \
+             only the box, so it cannot damage the line"
+        ));
+    }
+    if !old.is_empty()
+        && let Some(rest) = new.strip_prefix(old)
+        && (rest.starts_with('\n') || rest.starts_with("\r\n") || old.ends_with('\n'))
+        && !rest.trim().is_empty()
+    {
+        return Some(
+            "this only added lines after existing text: to add to the end of a section, \
+             use append with its heading; it needs no copy of the existing text"
+                .into(),
+        );
+    }
+    None
+}
+
 fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
     let body = &d.text[d.body_start..];
     match e {
@@ -284,14 +447,18 @@ fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
             let needle = d.norm(old, false);
             let found = occurrences(body, &needle);
             match found.as_slice() {
-                [i] => Ok(Splice {
-                    start: d.body_start + i,
-                    end: d.body_start + i + needle.len(),
-                    text: d.norm(new, false),
-                    lead: 0,
-                    section_level: None,
-                    task: None,
-                }),
+                [i] => {
+                    let new = d.norm(new, false);
+                    Ok(Splice {
+                        start: d.body_start + i,
+                        end: d.body_start + i + needle.len(),
+                        hint: replace_hint(&needle, &new),
+                        text: new,
+                        lead: 0,
+                        section_level: None,
+                        task: None,
+                    })
+                }
                 [] if d.text[..d.body_start].contains(&needle) => Err(
                     "the text is in the frontmatter: change properties with update_properties"
                         .into(),
@@ -317,24 +484,8 @@ fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
                 )),
             }
         }
-        BodyEdit::SetTask { line, done } => {
-            if !d.note.tasks.iter().any(|t| t.line == *line) {
-                let mut near: Vec<usize> = d.note.tasks.iter().map(|t| t.line).collect();
-                near.sort_by_key(|l| l.abs_diff(*line));
-                near.truncate(3);
-                near.sort();
-                return Err(if near.is_empty() {
-                    format!("line {line} is not a task, and the note has no tasks")
-                } else {
-                    format!(
-                        "line {line} is not a task (tasks nearby are on lines {})",
-                        near.iter()
-                            .map(|l| l.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                });
-            }
+        BodyEdit::SetTask { text, line, done } => {
+            let line = &find_task(d, text.as_deref(), *line)?;
             let at = d.lines.start(*line);
             let lt = d.line_text(*line);
             let bad = || format!("line {line}: cannot find the task's [ ] box");
@@ -362,6 +513,7 @@ fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
                 lead: 0,
                 section_level: None,
                 task: Some(*done),
+                hint: None,
             })
         }
         BodyEdit::Append { target, text } => {
@@ -399,6 +551,7 @@ fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
                 lead,
                 section_level: level,
                 task: None,
+                hint: None,
             })
         }
         BodyEdit::ReplaceSection {
@@ -443,6 +596,7 @@ fn plan(d: &Doc, e: &BodyEdit) -> Result<Splice, String> {
                 lead,
                 section_level: Some(s.level),
                 task: None,
+                hint: None,
             })
         }
     }
@@ -659,9 +813,15 @@ pub fn apply(content: &str, edits: &[BodyEdit]) -> Result<Applied, BodyError> {
         }
         ranges.push(range);
     }
+    let hints = splices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.hint.as_ref().map(|h| format!("{}: {h}", label(i))))
+        .collect();
     Ok(Applied {
         content: out,
         ranges,
+        hints,
     })
 }
 
@@ -702,7 +862,8 @@ mod tests {
         let out = ok(
             DOC,
             &[BodyEdit::SetTask {
-                line: 8,
+                text: None,
+                line: Some(8),
                 done: true,
             }],
         );
@@ -710,7 +871,8 @@ mod tests {
         let out = ok(
             DOC,
             &[BodyEdit::SetTask {
-                line: 9,
+                text: None,
+                line: Some(9),
                 done: false,
             }],
         );
@@ -720,7 +882,8 @@ mod tests {
             ok(
                 DOC,
                 &[BodyEdit::SetTask {
-                    line: 9,
+                    text: None,
+                    line: Some(9),
                     done: true
                 }]
             ),
@@ -729,14 +892,100 @@ mod tests {
         let e = err(
             DOC,
             &[BodyEdit::SetTask {
-                line: 7,
+                text: None,
+                line: Some(7),
                 done: true,
             }],
         );
         assert!(
-            e.contains("line 7 is not a task") && e.contains("8, 9, 12"),
+            e.contains("line 7 is not a task")
+                && e.contains("line 8: \"one\"; line 9: \"two\"; line 12"),
             "{e}"
         );
+    }
+
+    fn task(text: &str) -> BodyEdit {
+        BodyEdit::SetTask {
+            text: Some(text.into()),
+            line: None,
+            done: true,
+        }
+    }
+
+    #[test]
+    fn set_task_by_text() {
+        let tick = |t: &str| DOC.replace(&format!("- [ ] {t}"), &format!("- [x] {t}"));
+        // Exactly, ignoring case and spacing, as a unique part, or as a whole line.
+        assert_eq!(ok(DOC, &[task("one")]), tick("one"));
+        let doc = "- [ ] Move DNS to the new provider\n- [ ] Renew the SSL certificate\n";
+        let want = doc.replace("[ ] Move", "[x] Move");
+        assert_eq!(ok(doc, &[task("move  dns to the NEW provider")]), want);
+        assert_eq!(ok(doc, &[task("DNS")]), want);
+        assert_eq!(ok(doc, &[task("- [ ] Move DNS to the new provider")]), want);
+        // Ambiguous or missing: the error lists the tasks.
+        let e = err(doc, &[task("the")]);
+        assert!(
+            e.contains("2 tasks match") && e.contains("line 2: \"Renew"),
+            "{e}"
+        );
+        let e = err(doc, &[task("backup")]);
+        assert!(
+            e.contains("no task matches") && e.contains("line 1: \"Move"),
+            "{e}"
+        );
+        // Text and line must agree.
+        let both = |line| BodyEdit::SetTask {
+            text: Some("Renew".into()),
+            line: Some(line),
+            done: true,
+        };
+        assert!(ok(doc, &[both(2)]).contains("[x] Renew"));
+        assert!(err(doc, &[both(1)]).contains("the task on line 1 is \"Move"));
+        // An exact match wins over a longer task containing it.
+        let doc = "- [ ] call\n- [ ] call Ana\n";
+        assert_eq!(ok(doc, &[task("call")]), "- [x] call\n- [ ] call Ana\n");
+    }
+
+    #[test]
+    fn generic_edits_that_a_specific_one_does_better_get_a_hint() {
+        let a = apply(
+            DOC,
+            &[BodyEdit::ReplaceText {
+                old: "- [ ] one\n- [x] two".into(),
+                new: "- [x] one\n- [ ] two".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(a.hints.len(), 1);
+        assert!(
+            a.hints[0].starts_with("edit 1 (replace_text): this only ticked"),
+            "{:?}",
+            a.hints
+        );
+        assert!(a.hints[0].contains("\"text\": \"one\""), "{:?}", a.hints);
+        let a = apply(
+            DOC,
+            &[BodyEdit::ReplaceText {
+                old: "- [x] two".into(),
+                new: "- [x] two\n- [ ] three".into(),
+            }],
+        )
+        .unwrap();
+        assert!(a.hints[0].contains("use append"), "{:?}", a.hints);
+        // A real text change, or a specific edit: no hint.
+        let a = apply(
+            DOC,
+            &[
+                BodyEdit::ReplaceText {
+                    old: "- [ ] one".into(),
+                    new: "- [ ] uno".into(),
+                },
+                task("two"),
+                append(Some("Log"), "x"),
+            ],
+        )
+        .unwrap();
+        assert!(a.hints.is_empty(), "{:?}", a.hints);
     }
 
     #[test]
@@ -746,7 +995,8 @@ mod tests {
             err(
                 doc,
                 &[BodyEdit::SetTask {
-                    line: 2,
+                    text: None,
+                    line: Some(2),
                     done: true
                 }]
             )
@@ -756,7 +1006,8 @@ mod tests {
             ok(
                 doc,
                 &[BodyEdit::SetTask {
-                    line: 4,
+                    text: None,
+                    line: Some(4),
                     done: true
                 }]
             ),
@@ -908,7 +1159,8 @@ mod tests {
             &[
                 append(Some("Plan"), "added\nlines"),
                 BodyEdit::SetTask {
-                    line: 8,
+                    text: None,
+                    line: Some(8),
                     done: true,
                 },
             ],
@@ -922,7 +1174,8 @@ mod tests {
                     new: "x".into(),
                 },
                 BodyEdit::SetTask {
-                    line: 8,
+                    text: None,
+                    line: Some(8),
                     done: true,
                 },
             ],

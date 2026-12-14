@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
 use vaultdb_engine::{
-    BodyEdit, Error as EngineError, GrepOptions, LineRange, Match, Op, Options, Value, Vault,
+    BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, Op, Options, Value, Vault,
     Written,
 };
 use vaultdb_server::ops::BodyEditArg;
@@ -215,10 +215,11 @@ enum Cmd {
         #[command(flatten)]
         expect: Expect,
     },
-    /// Mark the task on LINE done (or open, with --open).
+    /// Mark a task done (or open, with --open). TASK is its text (or a part
+    /// only that task has) or its line number.
     Task {
         path: String,
-        line: usize,
+        task: String,
         /// Mark it open (`[ ]`) instead.
         #[arg(long)]
         open: bool,
@@ -740,18 +741,26 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         .and_then(|a| a.into_edit().map_err(|f| f.message))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let (w, ranges) = vault.edit_body(&path, &edits, expect.expect.as_deref())?;
-            report_edit(out, cli.format, &w, &ranges)?;
+            let (w, report) = vault.edit_body(&path, &edits, expect.expect.as_deref())?;
+            report_edit(out, cli.format, &w, &report)?;
         }
         Cmd::Task {
             path,
-            line,
+            task,
             open,
             expect,
         } => {
-            let edit = BodyEdit::SetTask { line, done: !open };
-            let (w, ranges) = vault.edit_body(&path, &[edit], expect.expect.as_deref())?;
-            report_edit(out, cli.format, &w, &ranges)?;
+            let (text, line) = match task.parse::<usize>() {
+                Ok(n) => (None, Some(n)),
+                Err(_) => (Some(task), None),
+            };
+            let edit = BodyEdit::SetTask {
+                text,
+                line,
+                done: !open,
+            };
+            let (w, report) = vault.edit_body(&path, &[edit], expect.expect.as_deref())?;
+            report_edit(out, cli.format, &w, &report)?;
         }
         Cmd::Write { path, expect } => {
             let content = read_stdin()?;
@@ -765,11 +774,15 @@ fn report_edit(
     out: &mut impl Write,
     format: Format,
     w: &Written,
-    ranges: &[LineRange],
+    report: &BodyReport,
 ) -> std::io::Result<()> {
+    for h in &report.hints {
+        eprintln!("hint: {}", safe(h));
+    }
     if format == Format::Json {
         warn_write(w);
-        let edits: Vec<Json> = ranges
+        let edits: Vec<Json> = report
+            .ranges
             .iter()
             .map(|r| json!({ "line_start": r.line_start, "line_end": r.line_end }))
             .collect();

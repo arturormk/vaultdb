@@ -148,7 +148,7 @@ Projects/Alpha.md:11-13 § Risks
 | `vaultdb append <path> key=value [--expect REV]` | Append an item to a list property. |
 | `vaultdb remove-item <path> key POSITION [--expect REV]` | Remove a list item (positions start at 0). |
 | `vaultdb rename-prop <path> old new [--expect REV]` | Rename a property, keeping its value as written. |
-| `vaultdb task <path> LINE [--open] [--expect REV]` | Mark the task on LINE done (or open). |
+| `vaultdb task <path> TASK [--open] [--expect REV]` | Mark a task done (or open). TASK is its text, or a part only that task has, or its line number. |
 | `vaultdb edit <path> [EDITS] [--expect REV]` | Edit the body: a JSON list of edits, as the `edit_body` tool takes them, from EDITS or standard input. See [Editing note bodies](#editing-note-bodies). |
 | `vaultdb create <path> [key=value ...] [--body TEXT \| --stdin]` | Create a note. It never replaces an existing file; folders are created as needed. |
 | `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
@@ -351,10 +351,10 @@ Changing one line of a long note should not mean sending the whole note back.
 
 | Edit | Arguments | What it does |
 |---|---|---|
-| `set_task` | `line`, `done` (default true) | Ticks or unticks the task on that line. Only the character between the brackets changes. |
+| `set_task` | `text` and/or `line`, `done` (default true) | Ticks or unticks a task. `text` finds it as written, then ignoring case and spacing, then as a part only that task has; no line numbers needed. Only the character between the brackets changes. |
 | `append` | `heading` or `heading_line` (optional), `text` | Adds lines at the end of a section's own text, before its first subheading, right after its last non-blank line, so a new `- [ ]` item joins the list. Without a heading: at the end of the note. |
 | `replace_section` | `heading` or `heading_line`, `text`, `with_subsections` (default false) | Replaces the text under a heading. The heading line and the blank lines around the old text stay; so do subsections, unless `with_subsections` is true. |
-| `replace_text` | `old`, `new` | Replaces text that occurs exactly once in the body. |
+| `replace_text` | `old`, `new` | The last resort: replaces text that occurs exactly once in the body. |
 
 ```sh
 vaultdb task Projects/Alpha.md 12
@@ -382,6 +382,11 @@ vaultdb edit Projects/Alpha.md --expect "$REV" \
   it. The error says which.
 - The result lists the lines each edit wrote in the new revision, so a second
   edit needs no second read.
+- **Hints steer agents to the specific edit.** Agents reach for what they know
+  (text replacement, like `sed`). A `replace_text` that only ticked a task box,
+  or only added lines after existing text, still succeeds, but the result
+  carries a `hints` entry naming `set_task` or `append` (the CLI prints it on
+  stderr). Likewise a `grep` for plain words gets a `hint` to use `search`.
 
 ## The MCP server and JSON API
 

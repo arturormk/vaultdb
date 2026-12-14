@@ -200,6 +200,18 @@ fn mcp_over_stdio() {
         json!([{"path": "Projects/Alpha.md", "heading": "Risks", "line": 13, "line_start": 13,
                 "line_end": 13, "snippet": "- [[ ] budget] review #finance"}])
     );
+    assert!(
+        r.get("hint").is_none(),
+        "punctuation is what grep is for: {r}"
+    );
+    let (err, r) = s.call("grep", json!({"pattern": "budget review"}));
+    assert!(!err, "{r}");
+    assert!(
+        r["hint"].as_str().unwrap().contains("Use search for words"),
+        "{r}"
+    );
+    let (_, r) = s.call("grep", json!({"pattern": "budget.*review", "regex": true}));
+    assert!(r.get("hint").is_none(), "{r}");
     let (err, msg) = s.call("grep", json!({"pattern": "(", "regex": true}));
     assert!(
         err && msg.as_str().unwrap().contains("invalid regular expression"),
@@ -345,9 +357,10 @@ fn mcp_over_stdio() {
     assert_eq!(w3["previous_revision"], w2["revision"]);
     let (err, w4) = s.call(
         "edit_body",
-        json!({"path": "Inbox/New.md", "expected_revision": w3["revision"], "edits": [{"op": "set_task", "line": 2}]}),
+        json!({"path": "Inbox/New.md", "expected_revision": w3["revision"], "edits": [{"op": "set_task", "text": "First"}]}),
     );
     assert!(!err, "{w4}");
+    assert!(w4.get("hints").is_none(), "{w4}");
     let (_, q) = s.call(
         "query",
         json!({"sql": "SELECT status FROM tasks WHERE path = 'Inbox/New.md'"}),
@@ -373,6 +386,19 @@ fn mcp_over_stdio() {
     assert!(err, "unknown fields are refused: {msg}");
     let (_, now) = s.call("read_note", json!({"path": "Inbox/New.md"}));
     assert_eq!(now["revision"], w4["revision"]);
+    // Ticking a box with replace_text works, with a hint to use set_task.
+    let (err, w5) = s.call(
+        "edit_body",
+        json!({"path": "Inbox/New.md", "expected_revision": w4["revision"], "edits": [
+            {"op": "replace_text", "old": "- [x] first", "new": "- [ ] first"}
+        ]}),
+    );
+    assert!(!err, "{w5}");
+    let hint = w5["hints"][0].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("set_task") && hint.contains("\"first\""),
+        "{w5}"
+    );
 
     for bad in ["../../Cargo.toml", "/etc/passwd", "", ".obsidian/app.json"] {
         let (err, _) = s.call("read_note", json!({"path": bad}));

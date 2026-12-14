@@ -94,6 +94,15 @@ impl Document {
     }
 }
 
+/// What a body edit did besides the write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyReport {
+    /// Lines each edit wrote in the new revision, in the order given.
+    pub ranges: Vec<LineRange>,
+    /// Advice: edits that a more specific edit does more safely.
+    pub hints: Vec<String>,
+}
+
 /// The result of a write that happened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Written {
@@ -297,17 +306,22 @@ impl Vault {
 
     /// Edit a note's body (§17): tasks, sections, exact text. Every edit
     /// addresses the note as it is at `expected`; the result is checked before
-    /// it is written (see [`vaultdb_core::body`]). Returns the lines each edit
-    /// wrote in the new revision.
+    /// it is written (see [`vaultdb_core::body`]).
     pub fn edit_body(
         &mut self,
         rel: &str,
         edits: &[BodyEdit],
         expected: Option<&str>,
-    ) -> Result<(Written, Vec<LineRange>)> {
+    ) -> Result<(Written, BodyReport)> {
         self.modify(rel, expected, |text| {
             vaultdb_core::body::apply(text, edits)
-                .map(|a| (a.content, a.ranges))
+                .map(|a| {
+                    let report = BodyReport {
+                        ranges: a.ranges,
+                        hints: a.hints,
+                    };
+                    (a.content, report)
+                })
                 .map_err(|e| e.to_string())
         })
     }

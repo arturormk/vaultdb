@@ -440,9 +440,32 @@ pub struct GrepOut {
     pub notes_searched: i64,
     /// More matches than the limit: narrow the pattern or use `where`.
     pub truncated: bool,
+    /// Advice for later calls, when search would have served better.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Plain words (no regex, no punctuation search cannot express): search
+/// finds them too, with word forms, accents and ranking.
+fn grep_hint(a: &GrepArgs) -> Option<String> {
+    let plain = !a.regex.unwrap_or(false)
+        && a.pattern.chars().any(char::is_alphanumeric)
+        && a.pattern
+            .chars()
+            .all(|c| c.is_alphanumeric() || c.is_whitespace() || "-_.'".contains(c));
+    plain.then(|| {
+        format!(
+            "{:?} is plain words: search finds them too, with their other forms \
+             (plural, accents, both languages), ranked, with the best section of each \
+             note. Use search for words; keep grep for regular expressions and exact \
+             punctuation.",
+            a.pattern
+        )
+    })
 }
 
 pub fn grep(v: &mut Vault, a: GrepArgs) -> Res<GrepOut> {
+    let hint = grep_hint(&a);
     let r = v.grep(&GrepOptions {
         pattern: &a.pattern,
         regex: a.regex.unwrap_or(false),
@@ -452,6 +475,7 @@ pub fn grep(v: &mut Vault, a: GrepArgs) -> Res<GrepOut> {
         limit: limit(a.limit, 50),
     })?;
     Ok(GrepOut {
+        hint,
         matches: r.matches as i64,
         notes: r.notes as i64,
         notes_searched: r.notes_searched as i64,
@@ -585,12 +609,17 @@ pub fn replace_note(v: &mut Vault, a: ReplaceArgs) -> Res<WrittenOut> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BodyEditArg {
-    /// Replace text that occurs exactly once in the body (after the
-    /// frontmatter), copied exactly from read_note, line breaks included.
+    /// Last resort, when no other edit fits (a fix inside a sentence):
+    /// replace text that occurs exactly once in the body, copied exactly from
+    /// read_note, line breaks included. Not for tasks (set_task) or adding
+    /// lines (append).
     ReplaceText { old: String, new: String },
-    /// Mark the task on this line done (`- [x]`) or, with done false, open (`- [ ]`).
+    /// Mark a task done (`- [x]`) or, with done false, open (`- [ ]`). Only
+    /// the box changes. Give the task's text as it reads in the note (or a
+    /// part of it that only that task has); `line` is optional.
     SetTask {
-        line: i64,
+        text: Option<String>,
+        line: Option<i64>,
         /// Default true.
         done: Option<bool>,
     },
@@ -633,10 +662,16 @@ impl BodyEditArg {
     pub fn into_edit(self) -> Res<BodyEdit> {
         Ok(match self {
             BodyEditArg::ReplaceText { old, new } => BodyEdit::ReplaceText { old, new },
-            BodyEditArg::SetTask { line, done } => BodyEdit::SetTask {
-                line: line_no(line, "line")?,
-                done: done.unwrap_or(true),
-            },
+            BodyEditArg::SetTask { text, line, done } => {
+                if text.is_none() && line.is_none() {
+                    return Err(bad("set_task needs the task's `text` (or its `line`)"));
+                }
+                BodyEdit::SetTask {
+                    text,
+                    line: line.map(|l| line_no(l, "line")).transpose()?,
+                    done: done.unwrap_or(true),
+                }
+            }
             BodyEditArg::Append {
                 heading,
                 heading_line,
@@ -685,6 +720,10 @@ pub struct EditBodyOut {
     pub written: WrittenOut,
     /// Where each edit landed in the new revision, in the order given.
     pub edits: Vec<EditedLines>,
+    /// Edits that worked but that a more specific edit does more safely:
+    /// follow this advice in later calls.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 pub fn edit_body(v: &mut Vault, a: EditBodyArgs) -> Res<EditBodyOut> {
@@ -696,10 +735,12 @@ pub fn edit_body(v: &mut Vault, a: EditBodyArgs) -> Res<EditBodyOut> {
         .into_iter()
         .map(BodyEditArg::into_edit)
         .collect::<Res<Vec<_>>>()?;
-    let (w, ranges) = v.edit_body(&a.path, &edits, Some(&a.expected_revision))?;
+    let (w, report) = v.edit_body(&a.path, &edits, Some(&a.expected_revision))?;
     Ok(EditBodyOut {
         written: w.into(),
-        edits: ranges
+        hints: report.hints,
+        edits: report
+            .ranges
             .into_iter()
             .map(|r| EditedLines {
                 line_start: r.line_start as i64,

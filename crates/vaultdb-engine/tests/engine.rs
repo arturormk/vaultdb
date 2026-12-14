@@ -170,12 +170,13 @@ fn body_edits_are_targeted_verified_and_indexed() {
         "---\ntype: list # comment\n---\n# Todo\n- [ ] milk\n- [ ] eggs\n\n# Log\nday 1\n";
     v.create(note, original).unwrap();
     let rev = v.read(note).unwrap().revision;
-    let (w, ranges) = v
+    let (w, report) = v
         .edit_body(
             note,
             &[
                 BodyEdit::SetTask {
-                    line: 5,
+                    text: None,
+                    line: Some(5),
                     done: true,
                 },
                 BodyEdit::Append {
@@ -196,8 +197,9 @@ fn body_edits_are_targeted_verified_and_indexed() {
             .replace("- [ ] milk", "- [x] milk")
             .replace("eggs\n", "eggs\n- [ ] bread\n")
     );
+    assert!(report.hints.is_empty());
     assert_eq!(
-        ranges,
+        report.ranges,
         [
             LineRange {
                 line_start: 5,
@@ -223,7 +225,8 @@ fn body_edits_are_targeted_verified_and_indexed() {
         .edit_body(
             note,
             &[BodyEdit::SetTask {
-                line: 6,
+                text: None,
+                line: Some(6),
                 done: true,
             }],
             Some(&rev),
@@ -235,7 +238,8 @@ fn body_edits_are_targeted_verified_and_indexed() {
         .edit_body(
             note,
             &[BodyEdit::SetTask {
-                line: 4,
+                text: None,
+                line: Some(4),
                 done: true,
             }],
             Some(&w.revision),
@@ -249,7 +253,8 @@ fn body_edits_are_targeted_verified_and_indexed() {
         .edit_body(
             note,
             &[BodyEdit::SetTask {
-                line: 5,
+                text: None,
+                line: Some(5),
                 done: true,
             }],
             Some(&w.revision),
