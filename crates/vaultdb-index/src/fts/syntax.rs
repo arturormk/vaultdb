@@ -9,6 +9,8 @@
 //! ```
 //!
 //! `OR` joins only its neighbours: `a b OR c d` means a AND (b OR c) AND d.
+//! Identifiers, paths and flags (`HDMI-A-1`, `~/apps/influxd`, `--mode`) are
+//! matched as phrases of their words.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
@@ -34,7 +36,15 @@ pub fn parse(input: &str) -> Result<Query, String> {
             chars.next();
             continue;
         }
-        let neg = c == '-';
+        // `-word` or `-"phrase"` excludes; a flag like `--mode` is searched
+        // for (as its words).
+        let neg = c == '-' && {
+            let mut ahead = chars.clone();
+            ahead.next();
+            ahead
+                .peek()
+                .is_some_and(|n| n.is_alphanumeric() || *n == '"')
+        };
         if neg {
             chars.next();
         }
@@ -176,6 +186,14 @@ mod tests {
             vec![Clause::Phrase(vec!["impossibility".into(), "first".into()])]
         );
         assert!(parse("-only").is_err());
+        // Flags are searched for, not excluded; a lone dash is ignored.
+        assert_eq!(
+            parse("--mode").unwrap().must,
+            vec![vec![Clause::Term("mode".into())]]
+        );
+        let q = parse("xrandr --output - -wayland").unwrap();
+        assert_eq!(q.must.len(), 2);
+        assert_eq!(q.not, vec![Clause::Term("wayland".into())]);
         let q = parse("4K resolución OR resolution \"video mode\" OR xrand*").unwrap();
         let g: Vec<String> = q.must.iter().map(|g| group_text(g)).collect();
         assert_eq!(

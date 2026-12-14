@@ -375,100 +375,23 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
         return Err(e);
     }
 
-    // Pass 1: implicit typing and JSON-context arguments. Identifiers are not yet
-    // replaced, so properties are still recognisable here.
-    let mut err = None;
-    let _ = visit_expressions_mut(&mut stmts, |e| {
-        let r = (|| -> Result<(), String> {
-            match e {
-                Expr::BinaryOp { left, op, right } => {
-                    let num = is_arith(op) || (is_cmp(op) && (is_number(left) || is_number(right)));
-                    let boolean = is_cmp(op) && (is_bool(left) || is_bool(right));
-                    for side in [left, right] {
-                        if scope.property(side)?.is_some() {
-                            if num {
-                                **side = call("as_number", (**side).clone());
-                            } else if boolean {
-                                **side = call("as_bool", (**side).clone());
-                            }
-                        }
-                    }
-                }
-                Expr::Between {
-                    expr, low, high, ..
-                } if is_number(low) && is_number(high) => {
-                    if scope.property(expr)?.is_some() {
-                        **expr = call("as_number", (**expr).clone());
-                    }
-                }
-                Expr::In {
-                    expr,
-                    target: InTarget::List(list),
-                    ..
-                } if !list.is_empty() && list.iter().all(is_number) => {
-                    if scope.property(expr)?.is_some() {
-                        **expr = call("as_number", (**expr).clone());
-                    }
-                }
-                Expr::Function(f) => {
-                    let name = f.name.to_string().to_lowercase();
-                    if NUMERIC_AGGS.contains(&name.as_str()) {
-                        for a in func_args(f) {
-                            if scope.property(a)?.is_some() {
-                                *a = call("as_number", a.clone());
-                            }
-                        }
-                    } else if JSON_FUNCS.contains(&name.as_str())
-                        && let Some(a) = func_args(f).into_iter().next()
-                    {
-                        if let Some((q, k)) = scope.property(a)? {
-                            *a = access(&q, &k, "->")?;
-                        }
-                        if name == "kind" {
-                            // DuckDB never passes NULL into a scalar function, so make
-                            // "missing" an explicit value both engines see.
-                            // (DuckDB types `->` results as JSON, where '' is invalid,
-                            // so cast to text first.)
-                            *a = parse_expr(&format!("coalesce(CAST({a} AS VARCHAR), '')"));
-                        }
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        })();
-        if let Err(m) = r {
-            err = Some(m);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
-    if let Some(m) = err {
+    // Passes 1 and 2 run first on each SELECT list, where SELECT aliases are
+    // not in scope (in `substr(summary, 1, 50) AS summary`, the inner
+    // `summary` is the property), then on the whole statement.
+    let bare = Scope {
+        tables: scope.tables.clone(),
+        select_aliases: HashSet::new(),
+    };
+    let mut projections = Projections {
+        scope: &bare,
+        err: None,
+    };
+    let _ = stmts.visit(&mut projections);
+    if let Some(m) = projections.err {
         return Err(m);
     }
-
-    // Pass 2: remaining property identifiers become text lookups.
-    let mut err = None;
-    let _ = visit_expressions_mut(&mut stmts, |e| {
-        match scope.property(e) {
-            Ok(Some((q, k))) => match access(&q, &k, "->>") {
-                Ok(x) => *e = x,
-                Err(m) => {
-                    err = Some(m);
-                    return ControlFlow::Break(());
-                }
-            },
-            Ok(None) => {}
-            Err(m) => {
-                err = Some(m);
-                return ControlFlow::Break(());
-            }
-        }
-        ControlFlow::Continue(())
-    });
-    if let Some(m) = err {
-        return Err(m);
-    }
+    run(&mut stmts, &scope, typing)?;
+    run(&mut stmts, &scope, lookup)?;
     if let Some(p) = top_projection(&mut stmts[0]) {
         for (item, name) in p.iter_mut().zip(names) {
             if let (SelectItem::UnnamedExpr(e), Some((original, name))) = (&*item, name)
@@ -482,6 +405,132 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
         }
     }
     Ok(stmts[0].to_string())
+}
+
+/// Pass 1: implicit typing and JSON-context arguments. Identifiers are not yet
+/// replaced, so properties are still recognisable here.
+fn typing(scope: &Scope, e: &mut Expr) -> Result<(), String> {
+    match e {
+        Expr::BinaryOp { left, op, right } => {
+            let num = is_arith(op) || (is_cmp(op) && (is_number(left) || is_number(right)));
+            let boolean = is_cmp(op) && (is_bool(left) || is_bool(right));
+            for side in [left, right] {
+                if scope.property(side)?.is_some() {
+                    if num {
+                        **side = call("as_number", (**side).clone());
+                    } else if boolean {
+                        **side = call("as_bool", (**side).clone());
+                    }
+                }
+            }
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } if is_number(low) && is_number(high) => {
+            if scope.property(expr)?.is_some() {
+                **expr = call("as_number", (**expr).clone());
+            }
+        }
+        Expr::In {
+            expr,
+            target: InTarget::List(list),
+            ..
+        } if !list.is_empty() && list.iter().all(is_number) => {
+            if scope.property(expr)?.is_some() {
+                **expr = call("as_number", (**expr).clone());
+            }
+        }
+        Expr::Function(f) => {
+            let name = f.name.to_string().to_lowercase();
+            if NUMERIC_AGGS.contains(&name.as_str()) {
+                for a in func_args(f) {
+                    if scope.property(a)?.is_some() {
+                        *a = call("as_number", a.clone());
+                    }
+                }
+            } else if JSON_FUNCS.contains(&name.as_str())
+                && let Some(a) = func_args(f).into_iter().next()
+            {
+                if let Some((q, k)) = scope.property(a)? {
+                    *a = access(&q, &k, "->")?;
+                }
+                if name == "kind" {
+                    // DuckDB never passes NULL into a scalar function, so make
+                    // "missing" an explicit value both engines see.
+                    // (DuckDB types `->` results as JSON, where '' is invalid,
+                    // so cast to text first.)
+                    *a = parse_expr(&format!("coalesce(CAST({a} AS VARCHAR), '')"));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Pass 2: remaining property identifiers become text lookups.
+fn lookup(scope: &Scope, e: &mut Expr) -> Result<(), String> {
+    if let Some((q, k)) = scope.property(e)? {
+        *e = access(&q, &k, "->>")?;
+    }
+    Ok(())
+}
+
+/// Apply `pass` to every expression in `node`.
+fn run<T: VisitMut>(
+    node: &mut T,
+    scope: &Scope,
+    pass: fn(&Scope, &mut Expr) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut err = None;
+    let _ = visit_expressions_mut(node, |e| match pass(scope, e) {
+        Ok(()) => ControlFlow::Continue(()),
+        Err(m) => {
+            err = Some(m);
+            ControlFlow::Break(())
+        }
+    });
+    err.map_or(Ok(()), Err)
+}
+
+/// Runs both passes on the SELECT list of every query.
+struct Projections<'a> {
+    scope: &'a Scope,
+    err: Option<String>,
+}
+
+impl Projections<'_> {
+    fn set_expr(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(sel) => {
+                for item in &mut sel.projection {
+                    if self.err.is_none() {
+                        let r = run(item, self.scope, typing)
+                            .and_then(|()| run(item, self.scope, lookup));
+                        self.err = r.err();
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.set_expr(left);
+                self.set_expr(right);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl VisitorMut for Projections<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<()> {
+        self.set_expr(&mut q.body);
+        if self.err.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
 }
 
 /// The projection of a plain top-level SELECT (not UNION etc.).
@@ -613,6 +662,25 @@ mod tests {
             !rewrite("SELECT path FROM documents UNION SELECT path FROM files ORDER BY 1")
                 .unwrap()
                 .contains("CASE WHEN")
+        );
+    }
+
+    #[test]
+    fn select_list_names_are_columns_not_aliases() {
+        let summary = "props ->> '$.\"summary\"'";
+        assert_eq!(
+            rewrite(
+                "SELECT path, substr(summary, 1, 50) AS summary FROM documents ORDER BY summary"
+            )
+            .unwrap(),
+            format!(
+                "SELECT path, SUBSTR({summary}, 1, 50) AS summary FROM documents ORDER BY summary"
+            )
+        );
+        // Typing still applies inside the SELECT list.
+        assert_eq!(
+            rewrite("SELECT budget * 2 AS budget FROM documents").unwrap(),
+            "SELECT as_number(props ->> '$.\"budget\"') * 2 AS budget FROM documents"
         );
     }
 

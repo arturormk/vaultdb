@@ -16,7 +16,9 @@ VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a da
 The files are the data; there is no fixed schema: frontmatter properties are discovered as \
 they are used. Start with vault_info to see which properties, folders and tags exist. Use \
 query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
-read one note. To change notes: update_properties (frontmatter only, nothing else in the \
+read one note. To see what a folder holds, query its notes with any summary-like property \
+vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Projects' OR folder LIKE \
+'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
 file changes), create_note, replace_note. Every change to an existing note needs the \
 revision from read_note; a conflict means the note changed since: read it again before \
 retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
@@ -130,7 +132,9 @@ impl VaultMcp {
                        'bombilla'). Returns notes ranked by relevance with the best-matching \
                        section, its line range, a snippet, and where it matched (title, \
                        properties.<key>, text). Syntax: words (all must match), \
-                       \"exact phrase\", a OR b, -excluded, prefix*. OR joins only its \
+                       \"exact phrase\", a OR b, -excluded, prefix*. Identifiers, paths, \
+                       IPs and flags can be searched as written (HDMI-A-1, \
+                       ~/apps/influxd, 192.168.1.10, --mode). OR joins only its \
                        neighbours: `a b OR c` means a AND (b OR c). Set match \"any\" to find \
                        notes with any of the words. When no note matches every group, the \
                        result says so (partial: true, with each group's note count and an \

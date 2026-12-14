@@ -104,7 +104,9 @@ Rows marked **→ Dn** are settled; see the decision log (§6).
 | Filesystem-watching mechanism | §22, §33.7 · **→ D9: `notify`, per-directory watches, event-triggered incremental sync** |
 | Script execution env / extension architecture | §24 |
 | Representation of dirs/tags/collections in queries | §8 (L244) · partly D7 (`folder` column, `tags` relation) |
-| Programmatic API, network protocol, auth | §27 (L1041), §32 · partly D9 (local JSON API mirroring the MCP tools; loopback only, no auth yet) |
+| Programmatic API, network protocol, auth | §27 (L1041), §32 · partly D9 (local JSON API mirroring the MCP tools; loopback only), D11 (bearer token) |
+| Semantic (vector) search | §11, §16; C7 · Not built. From agent feedback: combine vector hits with the keyword ranking (hybrid) instead of replacing it, since vectors are weak on exact names; keep `matched` and the snippet on vector hits, which is what lets agents trust results without opening notes. Until then, summary/keyword properties narrow the gap (search weighs properties 3× the text). |
+| Regex/substring `grep` operation | §25 · Planned as a fallback: search-shaped hits (path, section heading, line, context), `where`, capped with truncation reported; described for regular expressions and exact substrings only. Pairs of a partial search followed by a grep in the server log point at index gaps. |
 | SDK availability | §32 |
 | MCP tool names/granularity/schemas | §25 (L928), §33.9 · **→ D5** (first version) |
 | Operational dir inside vs outside vault | §29 · **→ D6: inside, overridable** |

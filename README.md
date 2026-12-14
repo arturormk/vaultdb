@@ -280,6 +280,16 @@ Monitors/Force video mode.md:6-8 § Steps  (in text; missing 4K)
   Restrict a search with `-w`, using SQL on documents:
   `vaultdb search "deadline" -w "folder = 'Projects' AND status = 'active'"`.
 
+### Helping search find your notes
+
+Search weighs a note's title most, then its frontmatter properties (3× the
+text), then the text. A short `summary` or a `keywords` list in a note's
+frontmatter, in the words people will search with (in both languages, if
+the vault mixes them), helps a lot. Search only matches words, so this is
+the best way to connect a note to synonyms like *FullHD* that it never uses.
+Identifiers, paths, IPs and flags can be searched as written:
+`vaultdb search "HDMI-A-1"`, `vaultdb search -- --mode`.
+
 ## Editing notes safely
 
 Every note has a **revision**: `blake3:` followed by the hash of its exact
