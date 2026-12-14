@@ -8,6 +8,8 @@ description = "VaultDB served over MCP (stdio and streamable HTTP) and a local J
 
 [dependencies]
 axum = "0.8"
+getrandom = "0.3.4"
+libc = "0.2.191"
 notify = "9.0.0"
 rmcp = { version = "3.13.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 schemars = "1"

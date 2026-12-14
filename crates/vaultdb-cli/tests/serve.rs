@@ -270,20 +270,57 @@ fn http_api_mcp_and_watcher() {
         .local_addr()
         .unwrap()
         .port();
-    let mut child = Command::new(BIN)
-        .arg("-C")
-        .arg(&vault)
-        .args(["serve", "--port", &port.to_string()])
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    // Start a server; it is killed when the guard drops, also on a panic.
+    let launch = |extra: &[&str]| {
+        let child = Command::new(BIN)
+            .arg("-C")
+            .arg(&vault)
+            .args(["serve", "--port", &port.to_string()])
+            .args(extra)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        assert!(ready, "server did not start");
+        KillOnDrop(child)
+    };
+    let server = launch(&[]);
     let host = format!("127.0.0.1:{port}");
-    let ready = (0..200).any(|_| {
-        std::thread::sleep(Duration::from_millis(25));
-        TcpStream::connect(("127.0.0.1", port)).is_ok()
-    });
-    assert!(ready, "server did not start");
-    let ct = [("Content-Type", "application/json")];
+
+    // The token file exists before the server listens, private to its owner.
+    let token_file = vault.join(".vaultdb/server.token");
+    let token = std::fs::read_to_string(&token_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(token.len(), 64);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let bearer = format!("Bearer {token}");
+    let auth = ("Authorization", bearer.as_str());
+    let ct = [("Content-Type", "application/json"), auth];
+
+    // No token, or a wrong one: 401 on every route.
+    let plain = [("Content-Type", "application/json")];
+    let wrong = [
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer 00"),
+    ];
+    for (method, path, headers) in [
+        ("POST", "/api/query", &plain[..]),
+        ("POST", "/api/query", &wrong[..]),
+        ("POST", "/mcp", &plain[..]),
+        ("GET", "/api", &plain[..]),
+    ] {
+        let (s, body) = http(port, method, path, &host, headers, r#"{"sql":"SELECT 1"}"#);
+        assert_eq!(s, 401, "{method} {path}: {body}");
+    }
     let api = |op: &str, body: Value| -> (u16, Value) {
         let (s, b) = http(
             port,
@@ -352,6 +389,7 @@ fn http_api_mcp_and_watcher() {
     let mcp_h = [
         ("Content-Type", "application/json"),
         ("Accept", "application/json, text/event-stream"),
+        auth,
     ];
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
     let (s, body) = http(port, "POST", "/mcp", &host, &mcp_h, init);
@@ -376,7 +414,7 @@ fn http_api_mcp_and_watcher() {
             "GET",
             "/api",
             &host,
-            &[("Origin", "http://evil.example")],
+            &[("Origin", "http://evil.example"), auth],
             ""
         )
         .0,
@@ -388,14 +426,34 @@ fn http_api_mcp_and_watcher() {
             "GET",
             "/api",
             &format!("localhost:{port}"),
-            &[("Origin", "http://localhost:3000")],
+            &[("Origin", "http://localhost:3000"), auth],
             ""
         )
         .0,
         200
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
+    // A restart keeps the token, so configured clients keep working;
+    // --rotate-token replaces it.
+    drop(server);
+    let read_token = || {
+        std::fs::read_to_string(&token_file)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    drop(launch(&["--no-watch"]));
+    assert_eq!(read_token(), token);
+    drop(launch(&["--no-watch", "--rotate-token"]));
+    assert_ne!(read_token(), token);
     std::fs::remove_dir_all(&vault).unwrap();
+}
+
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

@@ -101,6 +101,9 @@ enum Cmd {
         /// Append the log to this file instead of stderr.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Replace the HTTP token (<vault>/.vaultdb/server.token) with a new one.
+        #[arg(long, conflicts_with = "stdio")]
+        rotate_token: bool,
     },
     /// Show the vault and index status.
     Info,
@@ -246,6 +249,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         port,
         no_watch,
         log,
+        rotate_token,
     } = &cli.cmd
     {
         let log = match log {
@@ -269,7 +273,13 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
         } else {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
-            rt.block_on(vaultdb_server::serve_http(handle, log, addr))
+            let root = cli.vault.canonicalize()?;
+            let (token, file) = vaultdb_server::auth::load_or_create(&root, *rotate_token)?;
+            log.line(&format!(
+                "[start] HTTP clients must send `Authorization: Bearer <token>`; the token is in {}",
+                file.display()
+            ));
+            rt.block_on(vaultdb_server::serve_http(handle, log, addr, token))
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
         }
         return Ok(ExitCode::SUCCESS);

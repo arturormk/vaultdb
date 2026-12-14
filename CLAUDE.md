@@ -67,7 +67,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   interface uses (C19, D8); path checks for writes live here.
 - `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
   JSON API (`POST /api/<operation>`), both over `src/ops.rs`; the file watcher
-  (`src/watch.rs`) keeps the index current (D9).
+  (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
+  token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
   `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
   `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).

@@ -5,9 +5,11 @@
 //!   arguments as the MCP tools ([`ops`]);
 //! - a file watcher keeping the index current ([`watch`]).
 //!
-//! HTTP listens on loopback only and refuses requests whose `Host` (or
-//! `Origin`) is not a loopback name, on every route (DNS rebinding).
+//! HTTP listens on loopback only, refuses requests whose `Host` (or `Origin`)
+//! is not a loopback name (DNS rebinding), and requires the vault's bearer
+//! token ([`auth`]) on every route.
 
+pub mod auth;
 pub mod core;
 pub mod log;
 pub mod mcp;
@@ -70,7 +72,7 @@ pub async fn serve_stdio(handle: Handle, log: Log) -> Result<(), BoxError> {
 }
 
 /// The HTTP application: `/mcp` and `/api/<operation>`.
-pub fn router(handle: Handle, log: Log) -> axum::Router {
+pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
     let (h2, l2) = (handle.clone(), log.clone());
     let mcp = StreamableHttpService::new(
         move || Ok(mcp::VaultMcp::new(h2.clone(), l2.clone())),
@@ -85,12 +87,24 @@ pub fn router(handle: Handle, log: Log) -> axum::Router {
             log: log.clone(),
         })
         .route_service("/mcp", mcp)
+        .layer(middleware::from_fn_with_state(
+            Arc::new(token),
+            require_token,
+        ))
         .layer(middleware::from_fn(local_only))
         .layer(middleware::from_fn_with_state(log, trace))
 }
 
 /// Serve HTTP on a loopback address until the process is stopped.
-pub async fn serve_http(handle: Handle, log: Log, addr: SocketAddr) -> Result<(), BoxError> {
+///
+/// `token` is the bearer token every request must carry (see
+/// [`auth::load_or_create`]).
+pub async fn serve_http(
+    handle: Handle,
+    log: Log,
+    addr: SocketAddr,
+    token: String,
+) -> Result<(), BoxError> {
     if !addr.ip().is_loopback() {
         return Err(format!(
             "refusing to listen on {addr}: VaultDB serves loopback addresses only"
@@ -102,7 +116,7 @@ pub async fn serve_http(handle: Handle, log: Log, addr: SocketAddr) -> Result<()
         "[start] MCP at http://{0}/mcp, JSON API at http://{0}/api",
         listener.local_addr()?
     ));
-    axum::serve(listener, router(handle, log.clone()))
+    axum::serve(listener, router(handle, log.clone(), token))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -169,6 +183,24 @@ async fn local_only(req: Request, next: Next) -> Response {
         (
             StatusCode::FORBIDDEN,
             "forbidden: VaultDB accepts local requests only",
+        )
+            .into_response()
+    }
+}
+
+/// Every route needs `Authorization: Bearer <token>`.
+async fn require_token(State(token): State<Arc<String>>, req: Request, next: Next) -> Response {
+    let header = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    if auth::check(header, &token) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer")],
+            "unauthorized: send `Authorization: Bearer <token>`; the token is in <vault>/.vaultdb/server.token",
         )
             .into_response()
     }

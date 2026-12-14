@@ -281,11 +281,22 @@ vaultdb -C ~/Notes serve [--port 8765]      # MCP at http://127.0.0.1:8765/mcp, 
 ```
 
 Options: `--no-watch` (sync at start only), `--log <file>` (logs go to stderr
-by default, and never to stdout).
+by default, and never to stdout), `--rotate-token` (see below).
 
-HTTP listens on 127.0.0.1 only. It refuses any request whose `Host` or `Origin`
-is not a loopback name, so web pages cannot reach it through DNS rebinding.
-There is no authentication yet, so do not expose it beyond your machine.
+HTTP is protected in three ways:
+
+- It listens on 127.0.0.1 only.
+- It refuses any request whose `Host` or `Origin` is not a loopback name, so
+  web pages cannot reach it through DNS rebinding.
+- **Every request needs the vault's token**: `Authorization: Bearer <token>`.
+  This keeps out other users and programs on the same machine.
+  - The server creates the token on its first start, in
+    `<vault>/.vaultdb/server.token`, readable only by you.
+  - Restarts reuse it, so configured clients keep working.
+  - `vaultdb serve --rotate-token` replaces it.
+
+MCP over stdio needs no token: only the program that starts the server can
+talk to it.
 
 ### Connecting an agent
 
@@ -294,7 +305,8 @@ There is no authentication yet, so do not expose it beyond your machine.
 ```sh
 claude mcp add vaultdb -- vaultdb -C /path/to/vault serve --stdio
 # or, with `vaultdb serve` already running:
-claude mcp add --transport http vaultdb http://127.0.0.1:8765/mcp
+claude mcp add --transport http vaultdb http://127.0.0.1:8765/mcp \
+    --header "Authorization: Bearer $(cat /path/to/vault/.vaultdb/server.token)"
 ```
 
 **Claude Desktop and other MCP clients**, in their JSON configuration:
@@ -334,7 +346,8 @@ The same operations, with the same arguments and results:
 `POST /api/<tool name>` with a JSON object. `GET /api` lists them.
 
 ```sh
-curl -s localhost:8765/api/query -H 'Content-Type: application/json' \
+TOKEN=$(cat ~/Notes/.vaultdb/server.token)
+curl -s localhost:8765/api/query -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
      -d '{"sql": "SELECT basename, status FROM documents WHERE type = '\''project'\'' ORDER BY 1"}'
 # {"columns":["basename","status"],"rows":[["Alpha","active"],["Beta","paused"]],"truncated":false}
 ```
@@ -344,6 +357,8 @@ Errors are `{"error": {"kind": ..., "message": ...}}` with an HTTP status:
 | Status | Meaning |
 |---|---|
 | 400 | Bad request (bad SQL, invalid path, refused edit, …) |
+| 401 | Missing or wrong token |
+| 403 | Host or Origin is not a loopback name |
 | 404 | Not found |
 | 409 | Conflict |
 | 503 | Busy |
@@ -414,4 +429,5 @@ The design follows a written blueprint:
 - **Search:** no fuzzy (typo-tolerant) matching yet.
 - **Links:** block references (`^id`) and heading targets are stored but not
   checked. Note aliases are not used for resolution.
-- **Server:** no authentication; serve on localhost only.
+- **Server:** HTTP is for this machine only: there is no TLS, and it never
+  listens beyond loopback.
