@@ -16,7 +16,7 @@ use serde_json::Value as Json;
 use vaultdb_index::{Index, Info, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
 
-pub use vaultdb_index::{Hit, Options};
+pub use vaultdb_index::{Group, Hit, Match, Options, SearchResult};
 pub use vaultdb_write::{Op, Value, yaml_value};
 
 #[derive(Debug, thiserror::Error)]
@@ -133,8 +133,14 @@ impl Vault {
         Ok(self.index.query(sql, limit)?)
     }
 
-    pub fn search(&self, query: &str, filter: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
-        Ok(self.index.search(query, filter, limit)?)
+    pub fn search(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        limit: usize,
+        mode: Match,
+    ) -> Result<SearchResult> {
+        Ok(self.index.search(query, filter, limit, mode)?)
     }
 
     pub fn overview(&self, max_properties: usize) -> Result<vaultdb_index::Overview> {

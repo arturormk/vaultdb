@@ -166,6 +166,28 @@ fn mcp_over_stdio() {
     assert!(!err, "{r}");
     assert_eq!(r["hits"][0]["path"], "Projects/Alpha.md");
     assert_eq!(r["hits"][0]["heading"], "Risks");
+    assert_eq!(r["hits"][0]["matched"], json!(["text"]));
+    // Nothing matches every group: partial, explained; or ask for any word.
+    let (err, r) = s.call("search", json!({"query": "budget zzzqqq"}));
+    assert!(!err, "{r}");
+    assert_eq!(
+        (&r["partial"], &r["hits"][0]["missing"]),
+        (&json!(true), &json!(["zzzqqq"]))
+    );
+    assert_eq!(
+        r["groups"],
+        json!([{"group": "budget", "notes": 1}, {"group": "zzzqqq", "notes": 0}])
+    );
+    assert!(
+        r["explanation"].as_str().unwrap().contains("match \"any\""),
+        "{r}"
+    );
+    let (err, r) = s.call("search", json!({"query": "budget zzzqqq", "match": "any"}));
+    assert!(
+        !err && r["partial"] == json!(false) && r.get("explanation").is_none(),
+        "{r}"
+    );
+    assert_eq!(r["hits"][0]["path"], "Projects/Alpha.md");
 
     // Verified property update: typed values, only those lines change.
     let path = "Projects/Alpha.md";

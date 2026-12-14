@@ -111,14 +111,38 @@ fn index_query_search_info() {
             "type = 'project'",
         ],
     ));
-    assert_eq!(r[0]["path"], "Projects/Alpha.md");
-    assert_eq!(r[0]["heading"], "Risks");
+    assert_eq!(r["hits"][0]["path"], "Projects/Alpha.md");
+    assert_eq!(r["hits"][0]["heading"], "Risks");
+    assert_eq!(r["hits"][0]["matched"], serde_json::json!(["text"]));
+    assert_eq!(r["partial"], false);
 
-    // No match: exit code 1. Errors: exit code 2, message on stderr, nothing written.
+    // No match: exit code 1. A partial match explains itself and also exits 1;
+    // --any accepts it.
     assert_eq!(
         vaultdb(&vault, &["search", "zzzqqq"]).status.code(),
         Some(1)
     );
+    let o = vaultdb(&vault, &["search", "budget zzzqqq"]);
+    assert_eq!(o.status.code(), Some(1));
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.starts_with(
+            "No note matches all 2 groups of the query: budget (1 note) AND zzzqqq (0 notes)."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("Projects/Alpha.md:11-13 § Risks  (in text; missing zzzqqq)"),
+        "{text}"
+    );
+    assert_eq!(
+        vaultdb(&vault, &["search", "--any", "budget zzzqqq"])
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Errors: exit code 2, message on stderr, nothing written.
     let o = vaultdb(&vault, &["query", "DELETE FROM documents"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("only SELECT"));

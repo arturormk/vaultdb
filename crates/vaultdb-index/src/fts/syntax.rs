@@ -7,6 +7,8 @@
 //! -politics                 exclude
 //! prometaphys*              prefix
 //! ```
+//!
+//! `OR` joins only its neighbours: `a b OR c d` means a AND (b OR c) AND d.
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
@@ -133,6 +135,21 @@ fn render_fts5(q: &Query, boost: bool) -> String {
     s
 }
 
+/// A group as the user would write it: `4K`, `(resolución OR resolution)`.
+pub fn group_text(group: &[Clause]) -> String {
+    let c = |c: &Clause| match c {
+        Clause::Term(t) => t.clone(),
+        Clause::Phrase(w) => format!("\"{}\"", w.join(" ")),
+        Clause::Prefix(p) => format!("{p}*"),
+    };
+    let parts: Vec<String> = group.iter().map(c).collect();
+    if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        format!("({})", parts.join(" OR "))
+    }
+}
+
 /// All positive clauses as one OR-group: used to find the best section of a
 /// document that matched as a whole.
 pub fn any_positive(q: &Query) -> Query {
@@ -159,5 +176,15 @@ mod tests {
             vec![Clause::Phrase(vec!["impossibility".into(), "first".into()])]
         );
         assert!(parse("-only").is_err());
+        let q = parse("4K resolución OR resolution \"video mode\" OR xrand*").unwrap();
+        let g: Vec<String> = q.must.iter().map(|g| group_text(g)).collect();
+        assert_eq!(
+            g,
+            [
+                "4K",
+                "(resolución OR resolution)",
+                "(\"video mode\" OR xrand*)"
+            ]
+        );
     }
 }

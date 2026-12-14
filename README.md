@@ -164,7 +164,7 @@ Exit codes:
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | `search` found nothing |
+| 1 | `search` found no note that matches the whole query |
 | 2 | Error (bad SQL, invalid path, refused edit, …) |
 | 3 | Conflict: the file is not at the expected revision, and nothing was written |
 
@@ -249,6 +249,29 @@ How links are resolved:
 | `humor OR satire` | either word |
 | `physics -astronomy` | physics, but not astronomy |
 | `cosmolog*` | words starting with *cosmolog* |
+
+`OR` joins only the words on each side of it, and every resulting group must
+match: `4K resolución OR resolution xrandr` means *4K* AND (*resolución* OR
+*resolution*) AND *xrandr*. Use `--any` (MCP: `"match": "any"`) to find notes
+with any of the words, best matches first.
+
+If no note matches every group, the search does not just come back empty.
+For example, with notes on a 4K terminal font and on forcing a video mode:
+
+```text
+$ vaultdb search "4K resolution OR xrandr"
+No note matches all 2 groups of the query: 4K (1 note) AND (resolution OR xrandr) (2 notes). …
+
+Monitors/Terminal font on 4K.md:1-3  (in title; missing (resolution OR xrandr))
+    Terminal font on [4K]
+Monitors/Force video mode.md:6-8 § Steps  (in text; missing 4K)
+    Run [xrandr] to set the [resolution].
+```
+
+- It says how many notes match each group, then lists the closest notes, each
+  with the groups it misses. The exit code is 1, as for no match at all.
+- Every hit says where it matched: `title`, `properties.<key>` or `text`. A
+  title or property match takes its snippet from there.
 
 - Titles count most, then properties, then the text.
 - Exact word forms rank above stem-only matches.
@@ -348,7 +371,7 @@ its real address and token path filled in.
 |---|---|---|
 | `vault_info` | read | Note count, folders, every frontmatter property with how often it is used, its kinds and common values, common tags, unresolved links, conflict copies. Agents should call this first. |
 | `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
-| `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition) and `limit`. |
+| `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_note` | read | A file's content, properties and revision. |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |

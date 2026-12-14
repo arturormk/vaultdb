@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value as Json;
 use vaultdb_core::{FileEntry, Resolver, ScanOptions, is_conflict_copy, parse_note, revision};
 
-pub use fts::Hit;
+pub use fts::{Group, Hit, Match, SearchResult};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -439,8 +439,16 @@ impl Index {
     }
 
     /// Full-text search. `filter` is a VaultDB SQL condition on documents,
-    /// e.g. `type = 'essay' AND folder = 'essays'`.
-    pub fn search(&self, query: &str, filter: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+    /// e.g. `type = 'essay' AND folder = 'essays'`. With [`Match::All`], when
+    /// no note matches every group of the query, the result explains why and
+    /// holds the closest notes, marked partial.
+    pub fn search(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        limit: usize,
+        mode: Match,
+    ) -> Result<SearchResult> {
         let restrict = match filter {
             Some(f) => Some(
                 sql::rewrite(&format!("SELECT path FROM documents WHERE {f}"))
@@ -448,7 +456,7 @@ impl Index {
             ),
             None => None,
         };
-        fts::search(&self.conn, query, restrict.as_deref(), limit).map_err(Error::Search)
+        fts::search(&self.conn, query, restrict.as_deref(), limit, mode).map_err(Error::Search)
     }
 
     pub fn overview(&self, max_properties: usize) -> Result<Overview> {

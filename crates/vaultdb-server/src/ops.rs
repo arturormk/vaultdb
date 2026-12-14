@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use vaultdb_engine::{Error, Op, Vault, Written, yaml_value};
+use vaultdb_engine::{Error, Match, Op, Vault, Written, yaml_value};
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,13 +163,25 @@ pub fn query(v: &mut Vault, a: QueryArgs) -> Res<QueryOut> {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchArgs {
-    /// Words (all must match), "exact phrases", a OR b, -excluded, prefix*.
+    /// Words, "exact phrases", a OR b, -excluded, prefix*. Every group must
+    /// match; OR joins only its neighbours: `a b OR c` means a AND (b OR c).
     pub query: String,
     /// Optional VaultDB SQL condition on documents, e.g. "folder = 'Projects' AND status = 'active'".
     #[serde(rename = "where")]
     pub condition: Option<String>,
     /// Maximum notes (default 10, at most 1000).
     pub limit: Option<i64>,
+    /// "all" (default): every group must match. "any": notes with any of the
+    /// words or phrases, those matching more ranked higher.
+    #[serde(rename = "match")]
+    pub mode: Option<MatchMode>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchMode {
+    All,
+    Any,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -179,20 +191,58 @@ pub struct HitOut {
     pub heading: String,
     pub line_start: i64,
     pub line_end: i64,
-    /// Matched words in [brackets].
+    /// Matched words in [brackets], from the section, else from the title or
+    /// the matching properties.
     pub snippet: String,
     pub score: f64,
+    /// Where the query matched: "title", "properties.<key>", "text".
+    pub matched: Vec<String>,
+    /// Query groups this note does not match (partial results and match "any").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GroupOut {
+    /// The group as written, e.g. "(resolución OR resolution)".
+    pub group: String,
+    /// Notes matching this group alone (within `where`).
+    pub notes: i64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SearchOut {
     pub hits: Vec<HitOut>,
+    /// True when no note matches the whole query and `hits` are the closest
+    /// notes, each listing the groups it misses.
+    pub partial: bool,
+    /// When no note matches every group: each group with its note count.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupOut>,
+    /// Why nothing matched in full, and what to try.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
-    let hits = v.search(&a.query, a.condition.as_deref(), limit(a.limit, 10))?;
+    let mode = match a.mode {
+        Some(MatchMode::Any) => Match::Any,
+        _ => Match::All,
+    };
+    let r = v.search(&a.query, a.condition.as_deref(), limit(a.limit, 10), mode)?;
     Ok(SearchOut {
-        hits: hits
+        explanation: r.explanation(),
+        partial: r.partial,
+        groups: r
+            .groups
+            .into_iter()
+            .map(|g| GroupOut {
+                group: g.text,
+                notes: g.notes as i64,
+            })
+            .collect(),
+        hits: r
+            .hits
             .into_iter()
             .map(|h| HitOut {
                 path: h.path,
@@ -201,6 +251,8 @@ pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
                 line_end: h.line_end as i64,
                 snippet: h.snippet,
                 score: h.score,
+                matched: h.matched,
+                missing: h.missing,
             })
             .collect(),
     })

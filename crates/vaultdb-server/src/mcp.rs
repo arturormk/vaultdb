@@ -128,9 +128,16 @@ impl VaultMcp {
         description = "Full-text search over note titles, properties and text, in English and \
                        Spanish (word forms and accents are matched: 'bombillas' finds \
                        'bombilla'). Returns notes ranked by relevance with the best-matching \
-                       section, its line range and a snippet. Syntax: words (all must match), \
-                       \"exact phrase\", a OR b, -excluded, prefix*. Optional `where` restricts \
-                       to notes matching a VaultDB SQL condition on documents.",
+                       section, its line range, a snippet, and where it matched (title, \
+                       properties.<key>, text). Syntax: words (all must match), \
+                       \"exact phrase\", a OR b, -excluded, prefix*. OR joins only its \
+                       neighbours: `a b OR c` means a AND (b OR c). Set match \"any\" to find \
+                       notes with any of the words. When no note matches every group, the \
+                       result says so (partial: true, with each group's note count and an \
+                       explanation) and returns the closest notes, each listing what it \
+                       misses: an empty or partial result does not mean the vault lacks the \
+                       answer; try other words. Optional `where` restricts to notes matching \
+                       a VaultDB SQL condition on documents.",
         annotations(read_only_hint = true)
     )]
     async fn search(

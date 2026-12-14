@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
-use vaultdb_engine::{Error as EngineError, Op, Options, Value, Vault, Written};
+use vaultdb_engine::{Error as EngineError, Match, Op, Options, Value, Vault, Written};
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +85,9 @@ enum Cmd {
         r#where: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Match notes with any of the words, instead of every group.
+        #[arg(long)]
+        any: bool,
     },
     /// Serve the vault over MCP (stdio, or streamable HTTP at /mcp) and a JSON
     /// API (/api), keeping the index current as files change.
@@ -371,30 +374,50 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             query,
             r#where,
             limit,
+            any,
         } => {
-            let hits = vault.search(&query, r#where.as_deref(), limit)?;
+            let mode = if any { Match::Any } else { Match::All };
+            let r = vault.search(&query, r#where.as_deref(), limit, mode)?;
+            let explanation = r.explanation();
             if cli.format == Format::Json {
-                let v: Vec<Json> = hits
+                let hits: Vec<Json> = r
+                    .hits
                     .iter()
                     .map(|h| {
                         json!({ "path": h.path, "heading": h.heading, "line_start": h.line_start,
-                                "line_end": h.line_end, "snippet": h.snippet, "score": h.score })
+                                "line_end": h.line_end, "snippet": h.snippet, "score": h.score,
+                                "matched": h.matched, "missing": h.missing })
                     })
                     .collect();
-                writeln!(out, "{}", Json::Array(v))?;
+                let groups: Vec<Json> = r
+                    .groups
+                    .iter()
+                    .map(|g| json!({ "group": g.text, "notes": g.notes }))
+                    .collect();
+                let v = json!({ "hits": hits, "partial": r.partial, "groups": groups,
+                                "explanation": explanation });
+                writeln!(out, "{v}")?;
             } else {
-                for h in &hits {
+                if let Some(x) = &explanation {
+                    writeln!(out, "{}\n", safe(x))?;
+                }
+                for h in &r.hits {
                     let head = if h.heading.is_empty() {
                         String::new()
                     } else {
                         format!(" § {}", safe(&h.heading))
                     };
+                    let mut notes = vec![format!("in {}", h.matched.join(", "))];
+                    if !h.missing.is_empty() {
+                        notes.push(format!("missing {}", h.missing.join(", ")));
+                    }
                     writeln!(
                         out,
-                        "{}:{}-{}{head}",
+                        "{}:{}-{}{head}  ({})",
                         safe(&h.path),
                         h.line_start,
-                        h.line_end
+                        h.line_end,
+                        safe(&notes.join("; "))
                     )?;
                     if !h.snippet.is_empty() {
                         writeln!(
@@ -404,10 +427,13 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         )?;
                     }
                 }
-                if hits.is_empty() {
+                if r.hits.is_empty() && explanation.is_none() {
                     writeln!(out, "no matches")?;
-                    return Ok(ExitCode::from(1));
                 }
+            }
+            // Exit code 1: no note matches the whole query (partial hits or none).
+            if r.hits.is_empty() || r.partial {
+                return Ok(ExitCode::from(1));
             }
         }
         Cmd::Info => {

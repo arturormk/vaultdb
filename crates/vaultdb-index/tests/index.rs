@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
-use vaultdb_index::{Index, Options};
+use vaultdb_index::{Index, Match, Options};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -377,7 +377,12 @@ fn incremental_sync() {
             "{rel}"
         );
     }
-    assert!(ix.search("leads", None, 10).unwrap().is_empty());
+    assert!(
+        ix.search("leads", None, 10, Match::All)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
     assert_eq!(
         q(
             &ix,
@@ -481,8 +486,9 @@ fn judged_search_queries() {
         // The lab filtered with raw SQL; the core takes VaultDB SQL.
         let filter = f.get(3).map(|_| "contains(topics, 'Humor')");
         let top: Vec<String> = ix
-            .search(query, filter, 10)
+            .search(query, filter, 10, Match::All)
             .unwrap()
+            .hits
             .into_iter()
             .map(|h| h.path)
             .collect();
@@ -506,13 +512,13 @@ fn search_locates_sections() {
     let v = Vault::new("search-vault", "sections");
     let mut ix = v.open();
     ix.sync(false).unwrap();
-    let hits = ix.search("photon", None, 5).unwrap();
+    let hits = ix.search("photon", None, 5, Match::All).unwrap().hits;
     let h = &hits[0];
     assert!(h.path.ends_with("Gauge Theories for Beginners.md"));
     assert_eq!(h.heading, "Gauge symmetry");
     assert!(h.snippet.contains("[photon]"), "{}", h.snippet);
     assert!(h.line_start <= h.line_end);
-    assert!(ix.search("-only", None, 5).is_err());
+    assert!(ix.search("-only", None, 5, Match::All).is_err());
 }
 
 #[test]
@@ -617,4 +623,89 @@ fn order_by_a_property_sorts_values_not_text() {
         order("SELECT value FROM properties WHERE key = 'budget' AND idx IS NULL ORDER BY value"),
         ["80", "950", "1200", "TBD"]
     );
+}
+
+#[test]
+fn search_explains_an_empty_result_and_says_where_it_matched() {
+    let v = Vault::new("links-vault", "partial");
+    v.write(
+        "Monitors/Force video mode.md",
+        "---\nkeywords: [FullHD, 1080p]\n---\n# Force video mode\n\n## Steps\n\nRun xrandr to set the resolution.\n",
+    );
+    v.write(
+        "Monitors/Terminal font on 4K.md",
+        "# Notes\n\nMake the text bigger.\n",
+    );
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+
+    // Two groups, no note with both: an explanation and the closest notes.
+    let r = ix
+        .search("4K resolution OR xrandr", None, 10, Match::All)
+        .unwrap();
+    assert!(r.partial);
+    let groups: Vec<(&str, usize)> = r
+        .groups
+        .iter()
+        .map(|g| (g.text.as_str(), g.notes))
+        .collect();
+    // The fixture's README also mentions (link) resolution.
+    assert_eq!(groups, [("4K", 1), ("(resolution OR xrandr)", 2)]);
+    let text = r.explanation().unwrap();
+    assert!(text.starts_with("No note matches all 2 groups"), "{text}");
+    let by_path = |p: &str| {
+        r.hits
+            .iter()
+            .find(|h| h.path == p)
+            .unwrap_or_else(|| panic!("{p} in {:?}", r.hits))
+    };
+    let font = by_path("Monitors/Terminal font on 4K.md");
+    assert_eq!(font.missing, ["(resolution OR xrandr)"]);
+    assert_eq!(font.matched, ["title"]);
+    assert_eq!(font.snippet, "Terminal font on [4K]");
+    let force = by_path("Monitors/Force video mode.md");
+    assert_eq!(force.missing, ["4K"]);
+    assert_eq!(force.matched, ["text"]);
+    assert_eq!(force.heading, "Steps");
+
+    // A single group that matches nothing: counted, nothing partial.
+    let r = ix.search("zzqx", None, 10, Match::All).unwrap();
+    assert!(r.hits.is_empty() && !r.partial);
+    assert_eq!(r.explanation().unwrap(), "No note matches zzqx (0 notes).");
+    // One note is "1 note".
+    let r = ix.search("4K zzqx", None, 10, Match::All).unwrap();
+    assert!(
+        r.explanation()
+            .unwrap()
+            .contains("4K (1 note) AND zzqx (0 notes)")
+    );
+
+    // `any`: no explanation needed; hits still list what they miss.
+    let r = ix
+        .search("4K resolution OR xrandr", None, 10, Match::Any)
+        .unwrap();
+    assert!(!r.partial && r.groups.is_empty() && r.explanation().is_none());
+    assert_eq!(r.hits.len(), 3);
+
+    // A full match has nothing missing and names the property that matched,
+    // with a snippet from it.
+    let r = ix.search("FullHD", None, 10, Match::All).unwrap();
+    assert!(r.explanation().is_none());
+    let h = &r.hits[0];
+    assert_eq!(
+        (h.path.as_str(), h.matched.as_slice()),
+        (
+            "Monitors/Force video mode.md",
+            &["properties.keywords".to_string()][..]
+        )
+    );
+    assert!(h.snippet.contains("[FullHD]"), "{}", h.snippet);
+    assert!(h.missing.is_empty());
+
+    // The filter applies to the counts too.
+    let r = ix
+        .search("4K xrandr", Some("folder = 'Projects'"), 10, Match::All)
+        .unwrap();
+    assert_eq!(r.groups.iter().map(|g| g.notes).collect::<Vec<_>>(), [0, 0]);
+    assert!(r.hits.is_empty() && !r.partial);
 }
