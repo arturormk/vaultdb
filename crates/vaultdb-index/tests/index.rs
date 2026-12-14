@@ -571,3 +571,22 @@ fn planted_views_force_a_rebuild() {
     let ix = v.open();
     assert!(ix.rebuilt);
 }
+
+#[test]
+fn overview_lists_properties_folders_and_tags() {
+    let v = Vault::new("links-vault", "overview");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let o = ix.overview(2).unwrap();
+    assert_eq!((o.documents, o.files), (9, 11));
+    assert_eq!(o.properties[0].key, "type");
+    assert_eq!(o.properties[0].notes, 4);
+    assert_eq!(o.properties[0].examples, ["project", "hub", "person"]);
+    assert_eq!(o.properties.len(), 2);
+    assert!(o.more_properties > 0);
+    assert_eq!(
+        &o.folders[..2],
+        [(String::new(), 3), ("Projects".to_string(), 3)]
+    );
+    assert!(o.tags.contains(&("home".to_string(), 1)));
+}

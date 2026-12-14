@@ -86,6 +86,22 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Serve the vault over MCP (stdio, or streamable HTTP at /mcp) and a JSON
+    /// API (/api), keeping the index current as files change.
+    Serve {
+        /// Serve MCP over stdin/stdout (for agents that start VaultDB themselves).
+        #[arg(long, conflicts_with = "port")]
+        stdio: bool,
+        /// HTTP port on 127.0.0.1.
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Do not watch the vault (the index is synced at start only).
+        #[arg(long)]
+        no_watch: bool,
+        /// Append the log to this file instead of stderr.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
     /// Show the vault and index status.
     Info,
     /// Print a file. With --format json: path, revision, properties and content.
@@ -224,6 +240,39 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+    }
+    if let Cmd::Serve {
+        stdio,
+        port,
+        no_watch,
+        log,
+    } = &cli.cmd
+    {
+        let log = match log {
+            Some(f) => vaultdb_server::Log::new(Box::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(f)?,
+            )),
+            None => vaultdb_server::Log::stderr(),
+        };
+        let serve = vaultdb_server::ServeOptions {
+            vault: opts,
+            watch: (!no_watch).then(Default::default),
+        };
+        let handle = vaultdb_server::start(&cli.vault, serve, &log)
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
+        let rt = tokio::runtime::Runtime::new()?;
+        if *stdio {
+            rt.block_on(vaultdb_server::serve_stdio(handle, log))
+                .map_err(|e| e as Box<dyn std::error::Error>)?;
+        } else {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+            rt.block_on(vaultdb_server::serve_http(handle, log, addr))
+                .map_err(|e| e as Box<dyn std::error::Error>)?;
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     let mut vault = Vault::open(&cli.vault, opts)?;
     let reads_index = matches!(
@@ -371,6 +420,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
         }
+        Cmd::Serve { .. } => unreachable!("handled above"),
         Cmd::Read { path } => {
             let d = vault.read(&path)?;
             if cli.format == Format::Json {

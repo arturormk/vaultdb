@@ -3,7 +3,7 @@
 Filesystem-native, Markdown-backed database service over an Obsidian-compatible vault.
 Core principle: **the vault is the database; everything else is derived infrastructure.**
 
-Project status: spikes done; core read side (index, query, search) and verified writes built. The proposed stack is a Rust core
+Project status: spikes done; MVP slice built: index, query, search, verified writes, watcher, `vaultdb serve` (MCP + JSON API). The proposed stack is a Rust core
 (`docs/CHOOSING-TECH-STACK.md`); see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5.
 
 ## Design documents
@@ -65,9 +65,12 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   no-replace creation, conflict copies, the vault write lock.
 - `crates/vaultdb-engine/`: the one API over index and writes that every
   interface uses (C19, D8); path checks for writes live here.
+- `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
+  JSON API (`POST /api/<operation>`), both over `src/ops.rs`; the file watcher
+  (`src/watch.rs`) keeps the index current (D9).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
   `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
-  `write` (`-C <vault>`, `--format json`; exit code 3 = conflict).
+  `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).
@@ -82,7 +85,7 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
     `/tmp` (vim skips its backup-rename save there).
   - `tools/mcp-lab`: VaultDB over MCP with `rmcp` (stdio and streamable HTTP)
     plus a plain JSON API, all on one engine core; `client_check.py` drives it
-    with the official Python SDK (spike 5).
+    with the official Python SDK (spike 5). Superseded by `vaultdb-server`.
   - `query-lab` and `write-lab` also build as libraries, so later spikes reuse
     the engine and the verified writes instead of copying them.
 - `tests/fixtures/`: committed fixture vaults with hard cases. Tests copy them

@@ -119,7 +119,7 @@ fn replace_with_temp(path: &Path, tmp: &Path, expected: &str, new: &[u8]) -> io:
             }
             fsx::fsync_dir(fsx::parent(path))?;
             let c = fsx::conflict_path(path);
-            fsx::write_new(&c, new, None)?;
+            fsx::write_new(&c, new, Some(path))?;
             return Ok(Outcome::Conflict {
                 current: current_rev(path)?,
                 proposal: Some(c),
@@ -163,7 +163,7 @@ fn checked_rename(path: &Path, tmp: &Path, expected: &str) -> io::Result<Outcome
         None
     } else {
         let c = fsx::conflict_path(path);
-        fsx::write_new(&c, &after, None)?;
+        fsx::write_new(&c, &after, Some(path))?;
         Some(c)
     };
     Ok(Outcome::Committed {
@@ -263,6 +263,11 @@ mod tests {
         let d = dir("late");
         let p = d.join("a.md");
         std::fs::write(&p, "old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         // A program that had the old file open writes to it after the swap.
         inject(Point::DuringGrace, |_, displaced| {
             std::fs::write(displaced, "late\n").unwrap()
@@ -283,6 +288,14 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("a.conflict.")
         );
+        // Conflict copies are never more readable than the note.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&copy), 0o600);
+            assert_eq!(mode(&p), 0o600);
+        }
         assert_eq!(entries(&d).len(), 2);
         std::fs::remove_dir_all(&d).unwrap();
     }

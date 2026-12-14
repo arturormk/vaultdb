@@ -1,0 +1,412 @@
+# VaultDB
+
+VaultDB turns a folder of Markdown notes into a database you can query,
+search and safely edit, from the command line, from programs and from AI
+agents. The folder stays an ordinary
+[Obsidian](https://obsidian.md)-compatible vault.
+
+**The vault is the database.** Your `.md` files are the only source of truth.
+VaultDB derives an index from them (SQLite, in `.vaultdb/` inside the vault).
+You can delete that index at any time and VaultDB rebuilds it. Nothing is
+stored anywhere else, there is no schema to declare, and you can keep editing
+the notes in Obsidian, vim or anything else while VaultDB runs.
+
+What it does:
+
+- **Structured queries** in SQL over notes, frontmatter properties, sections,
+  links, tags and tasks. Properties are discovered as they are used and typed
+  when queried.
+- **Full-text search** in English and Spanish. Word forms and accents match
+  (`bombillas` finds *bombilla*), and each result points to the best-matching
+  section.
+- **Safe edits.**
+  - Changing a property touches only that property: comments, order and
+    formatting stay as written.
+  - Every write checks the note's *revision*, so a save made by another program
+    is never silently overwritten.
+- **Live index.** A file watcher picks up outside edits within about 100 ms.
+- **MCP server and JSON API**, so agents like Claude and other programs use the
+  same engine as the command line.
+
+> **Status:** early. The first usable version of the core is built and tested
+> on Linux. It covers indexing, queries, search, verified writes, watching and
+> the MCP server. See [Limitations](#limitations). The design is in
+> [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md); decisions are logged in
+> [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md) §6.
+
+## Contents
+
+- [Install](#install)
+- [Quick start](#quick-start)
+- [The `vaultdb` command](#the-vaultdb-command)
+- [VaultDB SQL](#vaultdb-sql)
+- [Search syntax](#search-syntax)
+- [Editing notes safely](#editing-notes-safely)
+- [The MCP server and JSON API](#the-mcp-server-and-json-api)
+- [The experiment tools (`tools/`)](#the-experiment-tools-tools)
+- [Repository layout and development](#repository-layout-and-development)
+- [Limitations](#limitations)
+
+## Install
+
+You need Rust 1.89 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
+so there is nothing else to install.
+
+```sh
+git clone <this repository> vaultdb && cd vaultdb
+cargo install --path crates/vaultdb-cli     # installs `vaultdb` into ~/.cargo/bin
+# or, without installing:
+cargo build --release -p vaultdb-cli        # binary at target/release/vaultdb
+```
+
+## Quick start
+
+```sh
+cd ~/Notes                       # any folder of Markdown files
+vaultdb index                    # build the index (in ~/Notes/.vaultdb/)
+vaultdb info                     # what is in the vault
+vaultdb query "SELECT basename, status, budget FROM documents WHERE type = 'project'"
+vaultdb search "budget review"
+vaultdb set Projects/Beta.md status=active
+```
+
+The examples in this README use the test vault in
+[`tests/fixtures/links-vault`](tests/fixtures/links-vault). There, `Projects/Alpha.md` is:
+
+```markdown
+---
+type: project
+status: active
+budget: 1200
+due: 2026-03-01
+---
+# Alpha
+
+Back to [Home](../Home.md). Details in [[Alpha#Risks]] and [[#Risks]].
+
+## Risks
+
+- [ ] budget review #finance
+```
+
+## The `vaultdb` command
+
+```text
+vaultdb [-C <vault>] [--format table|json] <command> ...
+```
+
+| Option | Meaning |
+|---|---|
+| `-C, --vault <dir>` | The vault. Default: the current directory (env `VAULTDB_VAULT`). |
+| `--format json` | Machine-readable output, for scripts. Default: `table`. |
+| `--index <file>` | Where the index lives. Default `<vault>/.vaultdb/index.sqlite` (env `VAULTDB_INDEX`). |
+| `--include-hidden <names>` | Hidden folders that belong to the vault, comma-separated. Default `.agents` (env `VAULTDB_INCLUDE_HIDDEN`). |
+
+Commands that read the index (`index`, `query`, `search`, `info`) first bring
+it up to date. That is cheap: unchanged files are skipped by size and
+modification time, so it takes ~30 ms on a vault of 2,000 files.
+
+### Reading
+
+| Command | What it does |
+|---|---|
+| `vaultdb index [--full] [--rebuild]` | Update the index and report what changed. `--full` re-hashes every file; `--rebuild` starts from scratch. |
+| `vaultdb info` | Vault and index status: files, notes, frontmatter errors, links, unresolved links, conflict copies. |
+| `vaultdb query "<sql>" [--limit N] [--explain]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. |
+| `vaultdb search "<words>" [-w "<condition>"] [--limit N]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
+| `vaultdb read <path>` | Print a file. With `--format json`: path, revision, properties and content. |
+
+```text
+$ vaultdb query "SELECT path, line FROM links WHERE resolved = 'Projects/Alpha.md' AND path <> resolved"
+path              line
+----------------  ----
+Home.md           8
+People/Ana.md     5
+Projects/Beta.md  6
+3 rows
+
+$ vaultdb search "budget review"
+Projects/Alpha.md:11-13 § Risks
+    - [ ] [budget] [review] #finance
+```
+
+### Writing
+
+| Command | What it does |
+|---|---|
+| `vaultdb set <path> key=value ... [--expect REV] [--string]` | Set properties. |
+| `vaultdb unset <path> key ... [--expect REV]` | Remove properties. |
+| `vaultdb append <path> key=value [--expect REV]` | Append an item to a list property. |
+| `vaultdb remove-item <path> key POSITION [--expect REV]` | Remove a list item (positions start at 0). |
+| `vaultdb rename-prop <path> old new [--expect REV]` | Rename a property, keeping its value as written. |
+| `vaultdb create <path> [key=value ...] [--body TEXT \| --stdin]` | Create a note. It never replaces an existing file; folders are created as needed. |
+| `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
+| `vaultdb serve [--stdio \| --port N]` | Run the [MCP server and JSON API](#the-mcp-server-and-json-api). |
+
+Values are JSON when they parse as JSON (`5`, `true`, `null`, `["a","b"]`) and
+text otherwise. Use `--string` to force text:
+
+```sh
+vaultdb set Projects/Alpha.md budget=1500 status=done 'owners=["Ana"]'
+vaultdb set Projects/Alpha.md --string code=007
+```
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | `search` found nothing |
+| 2 | Error (bad SQL, invalid path, refused edit, …) |
+| 3 | Conflict: the file is not at the expected revision, and nothing was written |
+
+### Which files are part of the vault
+
+- Every file is listed in `files`; Markdown files (`.md`) are also `documents`.
+- Hidden folders (names starting with `.`) are skipped, as Obsidian does,
+  except those on the include list. By default the list holds only `.agents`, a
+  place for instructions to agents.
+- `node_modules/` and `__pycache__/` are skipped.
+- VaultDB's own `.vaultdb/` is never part of the vault. Add `.vaultdb/` to the
+  vault's `.gitignore` if it is a git repository.
+- VaultDB writes only inside folders that are part of the vault.
+
+## VaultDB SQL
+
+VaultDB SQL is SQLite's SQL, with one addition: **frontmatter properties are
+columns of `documents`**, by name. Nothing has to be declared.
+
+```sql
+SELECT path, status, due
+FROM documents
+WHERE type = 'project' AND as_date(due) < '2027-01-01' AND contains(tags, 'urgent')
+ORDER BY due
+```
+
+Quote property names that are not plain identifiers: `"due date"`,
+`"is-done"`. Queries are read-only: only one `SELECT` is accepted.
+
+### Relations
+
+| Relation | One row per | Columns |
+|---|---|---|
+| `documents` | note | `path`, `folder`, `basename`, `size`, `modified`, `revision`, `fm_status` (`ok`/`none`/`error`), `fm_error`, `lines`, `props` (all properties as JSON), plus every property by name |
+| `properties` | property, and each list item | `path`, `key`, `idx` (position; NULL for the property itself), `value`, `kind` (`text`/`list`/`map`/`null`) |
+| `sections` | heading | `path`, `heading`, `level` (0 = text before the first heading), `line_start`, `line_end` |
+| `links` | link | `path`, `line`, `kind` (`wikilink`/`markdown`/`property`), `embed`, `target`, `subpath`, `display`, `resolved` (a path or NULL), `status` (`resolved`/`unresolved`/`ambiguous`/`external`) |
+| `tags` | tag | `path`, `tag` (without `#`), `source` (`frontmatter`/`inline`), `line` |
+| `tasks` | checkbox item | `path`, `line`, `status` (`' '`, `'x'`, …), `done`, `text` |
+| `files` | file (notes and attachments) | `path`, `folder`, `name`, `ext`, `size`, `modified`, `revision` |
+| `conflicts` | conflict copy | `path`, `original`, `size`, `modified` |
+
+How links are resolved:
+
+- Links resolve as in Obsidian: `[[Name]]` by name anywhere in the vault,
+  `[[Folder/Name]]` by path suffix, Markdown links relative to the note, all
+  case-insensitive. A name that matches several files is `ambiguous`.
+- Backlinks are a plain query: `SELECT path FROM links WHERE resolved = 'X.md'`.
+
+### Values and typing
+
+- Property values are stored as text, exactly as written.
+- They are converted where the query makes the meaning clear: compared with a
+  number (`budget > 1000`), in `SUM`/`AVG` or in arithmetic.
+- **`ORDER BY` gives no such hint**, so it sorts the text. Write
+  `ORDER BY as_number(budget)` or `ORDER BY as_date(due)` to sort by value.
+- A missing property is `NULL`.
+
+| Function | Result |
+|---|---|
+| `as_number(x)` | A number, or NULL. Accepts `12`, `-3.5`, `1e3`; rejects `1,000` and units. |
+| `as_bool(x)` | `true`/`yes`/`on`/`1` → 1, `false`/`no`/`off`/`0` → 0, else NULL (case-insensitive). |
+| `as_date(x)` | An ISO date `YYYY-MM-DD`, or NULL. |
+| `contains(list, 'item')` | Whether a list property contains the item. |
+| `get(map, 'key')` | A value from a map property. |
+| `kind(x)` | `missing`, `null`, `text`, `list` or `map`. |
+| `link_text(x)` | The target of a `[[wikilink]]` value, such as `location: "[[Shelf A]]"`. |
+
+## Search syntax
+
+| You write | It finds notes with |
+|---|---|
+| `software curator` | both words |
+| `"gauge symmetry"` | the phrase |
+| `humor OR satire` | either word |
+| `physics -astronomy` | physics, but not astronomy |
+| `cosmolog*` | words starting with *cosmolog* |
+
+- Titles count most, then properties, then the text.
+- Exact word forms rank above stem-only matches.
+- Each hit gives the best-matching section with its line range and a snippet.
+  Restrict a search with `-w`, using SQL on documents:
+  `vaultdb search "deadline" -w "folder = 'Projects' AND status = 'active'"`.
+
+## Editing notes safely
+
+Every note has a **revision**: `blake3:` followed by the hash of its exact
+bytes. `vaultdb read --format json` and the `read_note` tool return it.
+
+- **Property edits** change only the targeted text. Comments, key order, quoting
+  and the note body stay as written. Edits VaultDB cannot do exactly are refused
+  and leave the file untouched, for example on frontmatter with YAML anchors.
+- **With `--expect REV`**, nothing is written unless the note is still at that
+  revision. Without it, a property edit applies to the note as it is right now.
+  Replacing a whole file always requires the revision.
+- **Concurrent saves are never lost.** Each write puts a temp file beside the
+  note, checks the revision, and atomically swaps the temp in. It then verifies
+  that the content it replaced is the content it checked. If another program
+  saved in that instant:
+  - its version stays in place;
+  - yours is kept as `Name.conflict.<UTC time>.md`;
+  - the command reports a conflict.
+- **No silent failures.** A write is reported as done only when it is on disk
+  and in the index.
+
+## The MCP server and JSON API
+
+`vaultdb serve` gives agents and programs the same engine as the command line.
+While it runs, a file watcher keeps the index current: edits made in Obsidian or
+an editor show up in queries within about 100 ms.
+
+```sh
+vaultdb -C ~/Notes serve --stdio            # MCP over stdin/stdout
+vaultdb -C ~/Notes serve [--port 8765]      # MCP at http://127.0.0.1:8765/mcp, JSON API at /api
+```
+
+Options: `--no-watch` (sync at start only), `--log <file>` (logs go to stderr
+by default, and never to stdout).
+
+HTTP listens on 127.0.0.1 only. It refuses any request whose `Host` or `Origin`
+is not a loopback name, so web pages cannot reach it through DNS rebinding.
+There is no authentication yet, so do not expose it beyond your machine.
+
+### Connecting an agent
+
+**Claude Code:**
+
+```sh
+claude mcp add vaultdb -- vaultdb -C /path/to/vault serve --stdio
+# or, with `vaultdb serve` already running:
+claude mcp add --transport http vaultdb http://127.0.0.1:8765/mcp
+```
+
+**Claude Desktop and other MCP clients**, in their JSON configuration:
+
+```json
+{
+  "mcpServers": {
+    "vaultdb": {
+      "command": "/absolute/path/to/vaultdb",
+      "args": ["-C", "/absolute/path/to/vault", "serve", "--stdio"]
+    }
+  }
+}
+```
+
+### Tools
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `vault_info` | read | Note count, folders, every frontmatter property with how often it is used, its kinds and common values, common tags, unresolved links, conflict copies. Agents should call this first. |
+| `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
+| `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition) and `limit`. |
+| `read_note` | read | A file's content, properties and revision. |
+| `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
+| `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
+| `replace_note` | write | `path`, `content`, `expected_revision`. |
+
+- Every change to an existing note needs the revision from `read_note`.
+- Failures come back as tool errors that say what to do next. For a conflict,
+  that is to read the note again and retry.
+- The server works with Claude Code's current MCP protocol (2026-07-28) and
+  with the official Python SDK.
+
+### JSON API
+
+The same operations, with the same arguments and results:
+`POST /api/<tool name>` with a JSON object. `GET /api` lists them.
+
+```sh
+curl -s localhost:8765/api/query -H 'Content-Type: application/json' \
+     -d '{"sql": "SELECT basename, status FROM documents WHERE type = '\''project'\'' ORDER BY 1"}'
+# {"columns":["basename","status"],"rows":[["Alpha","active"],["Beta","paused"]],"truncated":false}
+```
+
+Errors are `{"error": {"kind": ..., "message": ...}}` with an HTTP status:
+
+| Status | Meaning |
+|---|---|
+| 400 | Bad request (bad SQL, invalid path, refused edit, …) |
+| 404 | Not found |
+| 409 | Conflict |
+| 503 | Busy |
+
+## The experiment tools (`tools/`)
+
+VaultDB is built empirically: each risky design question was settled by an
+experiment on real vaults before the core was written. The `tools/` directory
+keeps those experiments runnable, so their conclusions can be re-checked when
+something changes: a library upgrade, a new editor, another filesystem.
+
+The core crates contain what the experiments concluded. Each tool has a README
+with its commands. Each experiment has a report in [`docs/spikes/`](docs/spikes)
+with its question, method, measurements and decision, and each decision is
+logged in [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md) §6.
+
+| Tool | Question it answered | Decision |
+|---|---|---|
+| [`fm-lab`](tools/fm-lab) | Can Rust edit YAML frontmatter without losing comments and formatting, without a Python helper? It runs randomized edits on every note of a vault, checks each result by re-parsing, and cross-checks with `ruamel.yaml` (`oracle.py`). | **D1:** yes, with `saphyr-parser` and a span editor; unsupported constructs are refused. [Report](docs/spikes/01-frontmatter-editor.md) |
+| [`query-lab`](tools/query-lab) | SQLite or DuckDB for the index, and can a SQL dialect have schema-less, late-typed properties? It generates messy vaults, rewrites VaultDB SQL, runs a query suite on both engines and benchmarks them. | **D2:** SQLite, with properties as JSON and the dialect rewritten by `sqlparser-rs`. [Report](docs/spikes/02-query-engine.md) |
+| [`fts-lab`](tools/fts-lab) | SQLite FTS5 or Tantivy for full-text search, in English and Spanish? It evaluates judged queries and runs benchmarks. | **D3:** FTS5 with a custom Rust tokenizer that indexes stems and accent-folded words. [Report](docs/spikes/03-full-text-search.md) |
+| [`write-lab`](tools/write-lab) | Can VaultDB lock notes against editors, and if not, how does it write without losing their saves? It observes how editors save, races write strategies against simulated editors, crash-tests multi-file transactions and measures hashing cost. Linux only. | **D4:** no locks on notes (editors replace files). Verify-and-swap writes, conflict copies, journaled transactions, blake3 revisions. [Report](docs/spikes/04-locking-and-safe-writes.md) |
+| [`mcp-lab`](tools/mcp-lab) | Is the Rust MCP SDK (`rmcp`) good enough to serve agents in-process over stdio and HTTP? It was tested with Claude Code and the Python SDK. | **D5:** yes, with no adapter process. Superseded by `vaultdb serve`. [Report](docs/spikes/05-mcp-rmcp.md) |
+
+Build any of them with `cargo build --release -p <tool>`. `query-lab` and
+`write-lab` also build as libraries.
+
+## Repository layout and development
+
+```text
+crates/
+  vaultdb-frontmatter/  lossless frontmatter parsing and verified edits (D1)
+  vaultdb-core/         vault scanning, revisions, note parsing, link resolution
+  vaultdb-index/        the SQLite index: sync, VaultDB SQL, full-text search (D2, D3, D6, D7)
+  vaultdb-write/        verified writes, conflict copies, the vault lock (D4)
+  vaultdb-engine/       the one API over index and writes (D8)
+  vaultdb-server/       MCP, JSON API, file watcher (D5, D9)
+  vaultdb-cli/          the `vaultdb` binary
+tools/                  experiment tools (above)
+tests/fixtures/         small committed vaults with hard cases
+docs/                   blueprint, requirements and decision log, tech-stack analysis, spike reports
+```
+
+```sh
+cargo test                     # all tests (on copies of the fixture vaults)
+cargo clippy --all-targets
+cargo fmt
+```
+
+The design follows a written blueprint:
+
+- [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md): the design itself. It is long; use
+  [`BLUEPRINT_INDEX.md`](docs/BLUEPRINT_INDEX.md) and
+  [`BLUEPRINT_TOPICS.md`](docs/BLUEPRINT_TOPICS.md) to find sections.
+- [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md): the hard
+  constraints, the MVP list and the decision log.
+- [`docs/CHOOSING-TECH-STACK.md`](docs/CHOOSING-TECH-STACK.md): why Rust and
+  these libraries.
+
+## Limitations
+
+- **Platforms:** built and tested on Linux. Atomic-swap writes need Linux's
+  `renameat2`. Elsewhere, and on network filesystems, VaultDB falls back to a
+  checked rename, which has a small window it detects only after the fact.
+- **Editing:**
+  - Notes cannot yet be deleted or renamed through VaultDB.
+  - Multi-file transactions and editing parts of a note body are not built yet.
+- **Typing:** `ORDER BY` on a property sorts its text; see
+  [Values and typing](#values-and-typing).
+- **Search:** no fuzzy (typo-tolerant) matching yet.
+- **Links:** block references (`^id`) and heading targets are stored but not
+  checked. Note aliases are not used for resolution.
+- **Server:** no authentication; serve on localhost only.

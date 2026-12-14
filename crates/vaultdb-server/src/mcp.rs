@@ -1,0 +1,225 @@
+//! The MCP interface (D5): thin tools over [`crate::ops`]. Failures are tool
+//! results with `isError` and a message saying what to do next.
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
+
+use crate::core::Handle;
+use crate::log::Log;
+use crate::ops::{self, Res};
+
+const INSTRUCTIONS: &str = "\
+VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a database. \
+The files are the data; there is no fixed schema: frontmatter properties are discovered as \
+they are used. Start with vault_info to see which properties, folders and tags exist. Use \
+query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
+read one note. To change notes: update_properties (frontmatter only, nothing else in the \
+file changes), create_note, replace_note. Every change to an existing note needs the \
+revision from read_note; a conflict means the note changed since: read it again before \
+retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
+
+#[derive(Clone)]
+pub struct VaultMcp {
+    core: Handle,
+    log: Log,
+    tool_router: ToolRouter<Self>,
+}
+
+fn who(ctx: &RequestContext<RoleServer>) -> String {
+    let client = ctx
+        .client_info()
+        .map(|c| format!("{} {}", c.name, c.version))
+        .unwrap_or_else(|| "?".into());
+    let proto = ctx
+        .protocol_version()
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "?".into());
+    format!("client={client:?} protocol={proto}")
+}
+
+impl VaultMcp {
+    fn note(&self, tool: &str, ctx: &RequestContext<RoleServer>, detail: &str) {
+        self.log
+            .line(&format!("[mcp] {tool} {} {detail}", who(ctx)));
+    }
+
+    async fn run<A: Send + 'static, T: Send + 'static>(
+        &self,
+        tool: &'static str,
+        args: A,
+        f: fn(&mut vaultdb_engine::Vault, A) -> Res<T>,
+    ) -> Result<Json<T>, String> {
+        match self.core.call(move |v| f(v, args)).await {
+            Ok(t) => Ok(Json(t)),
+            Err(e) => {
+                self.log
+                    .line(&format!("[mcp] {tool} failed: {}", e.message));
+                Err(e.message)
+            }
+        }
+    }
+}
+
+#[tool_router]
+impl VaultMcp {
+    pub fn new(core: Handle, log: Log) -> Self {
+        Self {
+            core,
+            log,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Overview of the vault: number of notes, the folders with most notes, every \
+                       frontmatter property (how many notes use it, its kinds, common values), \
+                       common tags, unresolved links and conflict copies. Call this first.",
+        annotations(read_only_hint = true)
+    )]
+    async fn vault_info(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::InfoOut>, String> {
+        self.note("vault_info", &ctx, "");
+        self.run("vault_info", ops::InfoArgs {}, ops::info).await
+    }
+
+    #[tool(
+        description = "Run one read-only SELECT in VaultDB SQL (SQLite syntax).\n\
+            Relations (one row per…):\n\
+            - documents (note): path, folder, basename, size, modified, revision, fm_status \
+            ('ok'|'none'|'error'), lines. Every frontmatter property is also a column, by name; \
+            quote names with spaces or dashes: \"due date\".\n\
+            - properties (property, and list item): path, key, idx (position; NULL for the \
+            property itself), value, kind (text|list|map|null).\n\
+            - sections (heading): path, heading, level (0 = text before the first heading), \
+            line_start, line_end.\n\
+            - links (link): path, line, kind (wikilink|markdown|property), embed, target, \
+            subpath, display, resolved (path or NULL), status \
+            (resolved|unresolved|ambiguous|external). Backlinks: WHERE resolved = 'X.md'.\n\
+            - tags (tag): path, tag (without #), source (frontmatter|inline), line.\n\
+            - tasks (checkbox): path, line, status (' ', 'x', …), done, text.\n\
+            - files (any file, notes and attachments): path, folder, name, ext, size, modified, \
+            revision.\n\
+            - conflicts (conflict copy): path, original, size, modified.\n\
+            Property values are text, converted where the context is clear (compared with a \
+            number, SUM/AVG, arithmetic). Conversions: as_number(x), as_bool(x), as_date(x) \
+            (ISO date or NULL). Lists and maps: contains(list, 'item'), get(map, 'key'), kind(x) \
+            ('missing'|'null'|'text'|'list'|'map'). link_text(x) gives the target of a \
+            [[wikilink]]. A missing property is NULL.\n\
+            Example: SELECT path, status, due FROM documents WHERE type = 'project' AND \
+            as_date(due) < '2027-01-01' AND contains(tags, 'urgent') ORDER BY due",
+        annotations(read_only_hint = true)
+    )]
+    async fn query(
+        &self,
+        Parameters(a): Parameters<ops::QueryArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::QueryOut>, String> {
+        self.note("query", &ctx, &format!("{:?}", a.sql));
+        self.run("query", a, ops::query).await
+    }
+
+    #[tool(
+        description = "Full-text search over note titles, properties and text, in English and \
+                       Spanish (word forms and accents are matched: 'bombillas' finds \
+                       'bombilla'). Returns notes ranked by relevance with the best-matching \
+                       section, its line range and a snippet. Syntax: words (all must match), \
+                       \"exact phrase\", a OR b, -excluded, prefix*. Optional `where` restricts \
+                       to notes matching a VaultDB SQL condition on documents.",
+        annotations(read_only_hint = true)
+    )]
+    async fn search(
+        &self,
+        Parameters(a): Parameters<ops::SearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::SearchOut>, String> {
+        self.note("search", &ctx, &format!("{:?}", a.query));
+        self.run("search", a, ops::search).await
+    }
+
+    #[tool(
+        description = "Read one note (or any text file of the vault): its full content, \
+                       frontmatter included, its properties, and its revision. Keep the \
+                       revision to change the note.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_note(
+        &self,
+        Parameters(a): Parameters<ops::ReadArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::NoteOut>, String> {
+        self.note("read_note", &ctx, &format!("{:?}", a.path));
+        self.run("read_note", a, ops::read_note).await
+    }
+
+    #[tool(
+        description = "Set and/or remove frontmatter properties of a note. Nothing else in the \
+                       file changes (comments, order and formatting are kept). Needs the \
+                       revision from read_note; if the note changed since, nothing is written \
+                       and the call fails with a conflict. Returns the new revision.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn update_properties(
+        &self,
+        Parameters(a): Parameters<ops::UpdateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::WrittenOut>, String> {
+        self.note("update_properties", &ctx, &format!("{:?}", a.path));
+        self.run("update_properties", a, ops::update_properties)
+            .await
+    }
+
+    #[tool(
+        description = "Create a new note with optional frontmatter properties and body. Fails if \
+                       the file exists (it is never replaced). Folders are created as needed.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn create_note(
+        &self,
+        Parameters(a): Parameters<ops::CreateArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::WrittenOut>, String> {
+        self.note("create_note", &ctx, &format!("{:?}", a.path));
+        self.run("create_note", a, ops::create_note).await
+    }
+
+    #[tool(
+        description = "Replace the whole content of a note. Prefer update_properties for \
+                       frontmatter changes. Needs the revision from read_note; if the note \
+                       changed since, nothing is written and the call fails with a conflict.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn replace_note(
+        &self,
+        Parameters(a): Parameters<ops::ReplaceArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::WrittenOut>, String> {
+        self.note("replace_note", &ctx, &format!("{:?}", a.path));
+        self.run("replace_note", a, ops::replace_note).await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for VaultMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("vaultdb", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+}

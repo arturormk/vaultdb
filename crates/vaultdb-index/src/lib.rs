@@ -71,6 +71,8 @@ pub struct SyncReport {
     pub touched: usize,
     pub errors: Vec<String>,
     pub elapsed_ms: u128,
+    /// Directories that are part of the vault (`""` is the root).
+    pub dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +96,33 @@ pub struct Info {
     pub unresolved_links: i64,
     pub conflicts: i64,
     pub last_sync: Option<String>,
+}
+
+/// How a property is used across the vault.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyStat {
+    pub key: String,
+    /// Documents that have it.
+    pub notes: i64,
+    /// Kinds seen: text, list, map, null.
+    pub kinds: Vec<String>,
+    /// Most common values (text, at most 3, shortened).
+    pub examples: Vec<String>,
+}
+
+/// What a newcomer (person or agent) needs to start querying a vault.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overview {
+    pub documents: i64,
+    pub files: i64,
+    /// Folders with the most documents (at most 30).
+    pub folders: Vec<(String, i64)>,
+    /// Every property, most used first (at most `max_properties`).
+    pub properties: Vec<PropertyStat>,
+    /// Properties not listed because of the limit.
+    pub more_properties: i64,
+    /// Most used tags (at most 30).
+    pub tags: Vec<(String, i64)>,
 }
 
 pub struct Index {
@@ -275,6 +304,7 @@ impl Index {
             .collect();
         let mut report = SyncReport {
             errors: scan.errors,
+            dirs: scan.dirs,
             ..Default::default()
         };
 
@@ -419,6 +449,64 @@ impl Index {
             None => None,
         };
         fts::search(&self.conn, query, restrict.as_deref(), limit).map_err(Error::Search)
+    }
+
+    pub fn overview(&self, max_properties: usize) -> Result<Overview> {
+        let c = &self.conn;
+        let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+        let pairs = |sql: &str| -> Result<Vec<(String, i64)>> {
+            let mut st = c.prepare(sql)?;
+            let v = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(v)
+        };
+        let keys: Vec<(String, i64, String)> = {
+            let mut st = c.prepare(
+                "SELECT key, count(DISTINCT doc_id), group_concat(DISTINCT kind) FROM property_rows
+                 WHERE idx IS NULL GROUP BY key ORDER BY 2 DESC, 1",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let mut ex = c.prepare(
+            "SELECT value FROM property_rows WHERE key = ?1 AND kind = 'text' AND value <> ''
+             GROUP BY value ORDER BY count(*) DESC, value LIMIT 3",
+        )?;
+        let mut properties = Vec::new();
+        for (key, notes, kinds) in keys.iter().take(max_properties) {
+            let examples = ex
+                .query_map([key], |r| r.get::<_, String>(0))?
+                .map(|v| {
+                    v.map(|v| {
+                        let v = v.replace('\n', " ");
+                        if v.chars().count() > 40 {
+                            format!("{}…", v.chars().take(39).collect::<String>())
+                        } else {
+                            v
+                        }
+                    })
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            properties.push(PropertyStat {
+                key: key.clone(),
+                notes: *notes,
+                kinds: kinds.split(',').map(String::from).collect(),
+                examples,
+            });
+        }
+        Ok(Overview {
+            documents: count("SELECT count(*) FROM documents_t")?,
+            files: count("SELECT count(*) FROM files_t")?,
+            folders: pairs(
+                "SELECT folder, count(*) FROM documents_t GROUP BY folder ORDER BY 2 DESC, 1 LIMIT 30",
+            )?,
+            more_properties: keys.len().saturating_sub(max_properties) as i64,
+            properties,
+            tags: pairs(
+                "SELECT lower(tag), count(DISTINCT doc_id) FROM tag_rows GROUP BY lower(tag) ORDER BY 2 DESC, 1 LIMIT 30",
+            )?,
+        })
     }
 
     pub fn info(&self) -> Result<Info> {

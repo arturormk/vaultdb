@@ -137,6 +137,10 @@ impl Vault {
         Ok(self.index.search(query, filter, limit)?)
     }
 
+    pub fn overview(&self, max_properties: usize) -> Result<vaultdb_index::Overview> {
+        Ok(self.index.overview(max_properties)?)
+    }
+
     pub fn info(&self) -> Result<Info> {
         Ok(self.index.info()?)
     }

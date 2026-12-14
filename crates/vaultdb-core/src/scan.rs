@@ -85,6 +85,9 @@ pub struct Scan {
     pub files: Vec<FileEntry>,
     /// Entries that could not be read (permission errors and the like).
     pub errors: Vec<String>,
+    /// Every directory that is part of the vault, vault-relative (`""` is the
+    /// root), sorted: what a watcher must watch.
+    pub dirs: Vec<String>,
 }
 
 /// `Name.conflict.<UTC>.md` copies made by VaultDB (§18.3). They are files of
@@ -103,8 +106,16 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Scan> {
     }
     let mut files = Vec::new();
     let mut errors = Vec::new();
+    let mut dirs = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        let rel = dir.strip_prefix(root).unwrap_or(&dir);
+        dirs.push(
+            rel.components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
         let rd = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) => {
@@ -155,7 +166,12 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Scan> {
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Scan { files, errors })
+    dirs.sort();
+    Ok(Scan {
+        files,
+        errors,
+        dirs,
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +214,10 @@ mod tests {
                 "Note.md",
                 "Projects/.agents/AGENTS.md"
             ]
+        );
+        assert_eq!(
+            scan(&root, &ScanOptions::default()).unwrap().dirs,
+            ["", ".agents", "Projects", "Projects/.agents", "tools"]
         );
         // `.vaultdb` stays out even when asked for; an empty list hides all.
         let o = ScanOptions {

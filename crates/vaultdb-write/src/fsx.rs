@@ -113,12 +113,27 @@ pub fn parent(p: &Path) -> &Path {
 
 /// Create `path` (must not exist) with `bytes`, fsynced. Copies permissions from
 /// `like` when given, so a replacement keeps the original's mode.
+///
+/// With `like`, the file is created with that mode from the start (never
+/// readable more widely than the original, even briefly); otherwise with the
+/// default mode, as any new file.
 pub fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> io::Result<()> {
-    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
-    f.write_all(bytes)?;
-    if let Some(m) = like.and_then(|l| std::fs::metadata(l).ok()) {
+    let like = like.and_then(|l| std::fs::metadata(l).ok());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(m) = &like {
+            // The umask can only narrow this; set_permissions below restores it exactly.
+            opts.mode(m.permissions().mode() & 0o7777);
+        }
+    }
+    let mut f = opts.open(path)?;
+    if let Some(m) = like {
         f.set_permissions(m.permissions())?;
     }
+    f.write_all(bytes)?;
     f.sync_all()
 }
 

@@ -1,0 +1,388 @@
+//! The operations VaultDB serves, with their argument and result types. MCP
+//! tools and the JSON API (`POST /api/<operation>`) both call these, so the two
+//! interfaces cannot drift apart (C19).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as Json};
+use vaultdb_engine::{Error, Op, Vault, Written, yaml_value};
+
+/// Why an operation failed, for the transport to map (HTTP status, MCP error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    BadRequest,
+    NotFound,
+    Conflict,
+    Busy,
+    Internal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Failure {
+    pub kind: Kind,
+    pub message: String,
+}
+
+pub type Res<T> = Result<T, Failure>;
+
+fn bad(message: impl Into<String>) -> Failure {
+    Failure {
+        kind: Kind::BadRequest,
+        message: message.into(),
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        let kind = match &e {
+            Error::InvalidPath(_)
+            | Error::OutsideVault(_)
+            | Error::Protected(_)
+            | Error::NotText(_)
+            | Error::Edit { .. }
+            | Error::AlreadyExists(_) => Kind::BadRequest,
+            Error::NotFound(_) => Kind::NotFound,
+            Error::Conflict { .. } => Kind::Conflict,
+            Error::Busy(_) => Kind::Busy,
+            Error::Index(vaultdb_index::Error::Query(_) | vaultdb_index::Error::Search(_)) => {
+                Kind::BadRequest
+            }
+            Error::Io { .. } | Error::Index(_) => Kind::Internal,
+        };
+        let mut message = e.to_string();
+        if kind == Kind::Conflict {
+            message.push_str(
+                ". Read the note again, check what changed, and retry with its current revision.",
+            );
+        }
+        Failure { kind, message }
+    }
+}
+
+fn limit(l: Option<i64>, default: i64) -> usize {
+    l.unwrap_or(default).clamp(1, 1000) as usize
+}
+
+// ---------------------------------------------------------------- vault_info
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct InfoArgs {}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Count {
+    pub name: String,
+    pub notes: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Property {
+    pub key: String,
+    /// Notes that have it.
+    pub notes: i64,
+    /// Kinds seen: text, list, map, null.
+    pub kinds: Vec<String>,
+    /// Most common values.
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct InfoOut {
+    pub notes: i64,
+    pub files: i64,
+    /// Folders with the most notes ("" is the vault root).
+    pub folders: Vec<Count>,
+    /// Frontmatter properties, most used first.
+    pub properties: Vec<Property>,
+    /// Properties left out of the list (it is capped at 150).
+    pub more_properties: i64,
+    pub tags: Vec<Count>,
+    pub unresolved_links: i64,
+    /// `Name.conflict.<time>.md` copies waiting for someone to look at them.
+    pub conflict_copies: i64,
+}
+
+pub fn info(v: &mut Vault, _: InfoArgs) -> Res<InfoOut> {
+    let o = v.overview(150)?;
+    let i = v.info()?;
+    let counts = |x: Vec<(String, i64)>| {
+        x.into_iter()
+            .map(|(name, notes)| Count { name, notes })
+            .collect()
+    };
+    Ok(InfoOut {
+        notes: o.documents,
+        files: o.files,
+        folders: counts(o.folders),
+        properties: o
+            .properties
+            .into_iter()
+            .map(|p| Property {
+                key: p.key,
+                notes: p.notes,
+                kinds: p.kinds,
+                examples: p.examples,
+            })
+            .collect(),
+        more_properties: o.more_properties,
+        tags: counts(o.tags),
+        unresolved_links: i.unresolved_links,
+        conflict_copies: i.conflicts,
+    })
+}
+
+// ---------------------------------------------------------------- query
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct QueryArgs {
+    /// One SELECT in VaultDB SQL.
+    pub sql: String,
+    /// Maximum rows (default 100, at most 1000).
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct QueryOut {
+    pub columns: Vec<String>,
+    /// One array per row, in column order.
+    pub rows: Vec<Vec<Json>>,
+    /// More rows matched than were returned.
+    pub truncated: bool,
+}
+
+pub fn query(v: &mut Vault, a: QueryArgs) -> Res<QueryOut> {
+    let r = v.query(&a.sql, limit(a.limit, 100))?;
+    Ok(QueryOut {
+        columns: r.columns,
+        rows: r.rows,
+        truncated: r.truncated,
+    })
+}
+
+// ---------------------------------------------------------------- search
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    /// Words (all must match), "exact phrases", a OR b, -excluded, prefix*.
+    pub query: String,
+    /// Optional VaultDB SQL condition on documents, e.g. "folder = 'Projects' AND status = 'active'".
+    #[serde(rename = "where")]
+    pub condition: Option<String>,
+    /// Maximum notes (default 10, at most 1000).
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HitOut {
+    pub path: String,
+    /// Best-matching section ("" when only the title or properties matched).
+    pub heading: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    /// Matched words in [brackets].
+    pub snippet: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SearchOut {
+    pub hits: Vec<HitOut>,
+}
+
+pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
+    let hits = v.search(&a.query, a.condition.as_deref(), limit(a.limit, 10))?;
+    Ok(SearchOut {
+        hits: hits
+            .into_iter()
+            .map(|h| HitOut {
+                path: h.path,
+                heading: h.heading,
+                line_start: h.line_start as i64,
+                line_end: h.line_end as i64,
+                snippet: h.snippet,
+                score: h.score,
+            })
+            .collect(),
+    })
+}
+
+// ---------------------------------------------------------------- read_note
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadArgs {
+    /// Vault-relative path, e.g. "Projects/Alpha.md".
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NoteOut {
+    pub path: String,
+    /// Pass this as expected_revision to modify the note.
+    pub revision: String,
+    /// ok, none (no frontmatter) or error (frontmatter not parseable).
+    pub frontmatter: String,
+    /// Frontmatter properties; values are text as written.
+    pub properties: Json,
+    /// The whole file, frontmatter included.
+    pub content: String,
+}
+
+pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
+    let d = v.read(&a.path)?;
+    Ok(NoteOut {
+        path: d.path,
+        revision: d.revision,
+        frontmatter: d.fm_status.to_string(),
+        properties: d.props,
+        content: d.content,
+    })
+}
+
+// ---------------------------------------------------------------- writes
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WrittenOut {
+    pub path: String,
+    /// The note's revision now.
+    pub revision: String,
+    /// The revision replaced (null for a new note).
+    pub previous_revision: Option<String>,
+    /// False if the change was already there (nothing written).
+    pub changed: bool,
+    /// Another program wrote to the note while it was replaced; its version is
+    /// kept in this file. Tell the user.
+    pub preserved_external_copy: Option<String>,
+    pub warning: Option<String>,
+}
+
+impl From<Written> for WrittenOut {
+    fn from(w: Written) -> Self {
+        let mut warning = w
+            .index_warning
+            .map(|e| format!("written, but the index was not refreshed: {e}"));
+        if w.fallback && warning.is_none() {
+            warning =
+                Some("this filesystem lacks atomic exchange; a checked rename was used".into());
+        }
+        WrittenOut {
+            path: w.path,
+            revision: w.revision,
+            previous_revision: w.previous,
+            changed: w.changed,
+            preserved_external_copy: w.preserved,
+            warning,
+        }
+    }
+}
+
+fn values(m: &Map<String, Json>) -> Res<Vec<Op>> {
+    m.iter()
+        .map(|(k, v)| {
+            Ok(Op::Set {
+                key: k.clone(),
+                value: yaml_value(v).map_err(bad)?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateArgs {
+    /// Vault-relative path of the note.
+    pub path: String,
+    /// The revision from read_note. Nothing is written if the note changed since.
+    pub expected_revision: String,
+    /// Properties to set (created if missing), as JSON values written as YAML of
+    /// the same type: 9 → `9`, "9" → `"9"`, true → `true`, ["a"] → a list, null → empty.
+    pub set: Option<Map<String, Json>>,
+    /// Properties to remove.
+    pub remove: Option<Vec<String>>,
+}
+
+pub fn update_properties(v: &mut Vault, a: UpdateArgs) -> Res<WrittenOut> {
+    let mut ops = a.set.as_ref().map(values).transpose()?.unwrap_or_default();
+    ops.extend(
+        a.remove
+            .unwrap_or_default()
+            .into_iter()
+            .map(|key| Op::Remove { key }),
+    );
+    if ops.is_empty() {
+        return Err(bad("nothing to do: give `set` and/or `remove`"));
+    }
+    Ok(v.edit(&a.path, &ops, Some(&a.expected_revision))?.into())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateArgs {
+    /// Vault-relative path ending in .md. Folders are created as needed.
+    pub path: String,
+    /// Frontmatter properties, as in update_properties.
+    pub properties: Option<Map<String, Json>>,
+    /// Markdown body.
+    pub body: Option<String>,
+}
+
+pub fn create_note(v: &mut Vault, a: CreateArgs) -> Res<WrittenOut> {
+    let mut content = a.body.unwrap_or_default();
+    if let Some(p) = &a.properties
+        && !p.is_empty()
+    {
+        content = vaultdb_write::edit_all(&content, &values(p)?).map_err(|e| bad(e.to_string()))?;
+    }
+    Ok(v.create(&a.path, &content)?.into())
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplaceArgs {
+    /// Vault-relative path of the note.
+    pub path: String,
+    /// The complete new file, frontmatter included.
+    pub content: String,
+    /// The revision from read_note. Nothing is written if the note changed since.
+    pub expected_revision: String,
+}
+
+pub fn replace_note(v: &mut Vault, a: ReplaceArgs) -> Res<WrittenOut> {
+    Ok(v.write(&a.path, &a.content, &a.expected_revision)?.into())
+}
+
+/// The JSON API: run an operation by name on JSON arguments.
+pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
+    fn run<A: for<'de> Deserialize<'de>, T: Serialize>(
+        v: &mut Vault,
+        args: Json,
+        f: fn(&mut Vault, A) -> Res<T>,
+    ) -> Res<Json> {
+        let a: A =
+            serde_json::from_value(args).map_err(|e| bad(format!("invalid arguments: {e}")))?;
+        serde_json::to_value(f(v, a)?).map_err(|e| Failure {
+            kind: Kind::Internal,
+            message: e.to_string(),
+        })
+    }
+    match op {
+        "vault_info" => run(v, args, info),
+        "query" => run(v, args, query),
+        "search" => run(v, args, search),
+        "read_note" => run(v, args, read_note),
+        "update_properties" => run(v, args, update_properties),
+        "create_note" => run(v, args, create_note),
+        "replace_note" => run(v, args, replace_note),
+        _ => Err(Failure {
+            kind: Kind::NotFound,
+            message: format!("no such operation: {op:?}"),
+        }),
+    }
+}
+
+/// Names served by [`dispatch`], for listings.
+pub const OPERATIONS: &[&str] = &[
+    "vault_info",
+    "query",
+    "search",
+    "read_note",
+    "update_properties",
+    "create_note",
+    "replace_note",
+];

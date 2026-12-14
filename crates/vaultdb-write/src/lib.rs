@@ -32,12 +32,29 @@ impl VaultLock {
     /// Take the lock in `ops_dir/locks/write.lock`, waiting up to `timeout`.
     pub fn acquire(ops_dir: &Path, timeout: Duration) -> io::Result<VaultLock> {
         let dir = ops_dir.join("locks");
-        std::fs::create_dir_all(&dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("write.lock"))?;
+        // Never follow a symlink planted at any step to the lock file: check
+        // each directory before creating anything inside it.
+        for p in [ops_dir, dir.as_path()] {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is a symbolic link", p.display()),
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(p)?,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
+        let file = opts.open(dir.join("write.lock"))?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
@@ -93,6 +110,27 @@ mod tests {
         drop(a);
         VaultLock::acquire(&d, Duration::ZERO).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_never_follows_symlinks() {
+        let base = std::env::temp_dir().join(format!("vaultdb-lock-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        // A symlinked ops dir, a symlinked locks dir, a symlinked lock file.
+        std::os::unix::fs::symlink(&elsewhere, base.join("ops1")).unwrap();
+        assert!(VaultLock::acquire(&base.join("ops1"), Duration::ZERO).is_err());
+        std::fs::create_dir_all(base.join("ops2")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, base.join("ops2/locks")).unwrap();
+        assert!(VaultLock::acquire(&base.join("ops2"), Duration::ZERO).is_err());
+        std::fs::create_dir_all(base.join("ops3/locks")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("target"), base.join("ops3/locks/write.lock"))
+            .unwrap();
+        assert!(VaultLock::acquire(&base.join("ops3"), Duration::ZERO).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
