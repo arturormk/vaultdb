@@ -758,13 +758,15 @@ pub fn edit_body(v: &mut Vault, a: EditBodyArgs) -> Res<EditBodyOut> {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MoveArgs {
-    /// Vault-relative path of the note (or attachment) to move or rename.
+    /// Vault-relative path of the note, attachment or folder to move or rename.
     pub path: String,
-    /// Its new path, with the same extension; or a folder ending in "/" to
-    /// keep the name. Folders are created as needed.
+    /// Its new path. A note keeps its extension; a note given an existing
+    /// folder, or a path ending in "/", goes into it with its name. For a
+    /// folder this is always the folder's own new path. Missing parent
+    /// folders are created.
     pub new_path: String,
     /// The revision from read_note, to move only if the note did not change
-    /// since. Optional: the links are checked either way.
+    /// since. Optional: the links are checked either way. Not for folders.
     pub expected_revision: Option<String>,
     /// Move even if some links to it cannot be rewritten exactly (they will
     /// point nowhere). Without it such a move is refused and lists them.
@@ -798,8 +800,10 @@ pub struct MentionOut {
 pub struct MoveOut {
     pub path: String,
     pub new_path: String,
-    /// The moved note's revision at its new path.
-    pub revision: String,
+    /// The moved note's revision at its new path (null for a folder).
+    pub revision: Option<String>,
+    /// How many files moved (more than 1 for a folder).
+    pub files_moved: i64,
     /// Notes whose links were rewritten to the new path, the moved note included.
     pub updated_notes: Vec<UpdatedNoteOut>,
     /// Links left pointing nowhere (only with allow_unfixed_links).
@@ -827,6 +831,7 @@ impl From<Moved> for MoveOut {
             path: m.from,
             new_path: m.to,
             revision: m.revision,
+            files_moved: m.files as i64,
             updated_notes: m
                 .updated
                 .into_iter()
@@ -863,13 +868,13 @@ impl From<Moved> for MoveOut {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeleteArgs {
-    /// Vault-relative path of the note (or attachment) to delete.
+    /// Vault-relative path of the note, attachment or folder to delete.
     pub path: String,
     /// The revision from read_note, to delete only if the note did not
     /// change since.
     pub expected_revision: Option<String>,
     /// Delete for good instead of moving it to the vault's .trash folder.
-    /// Only when the user asks for it.
+    /// Only when the user asks for it; not for folders.
     pub permanent: Option<bool>,
 }
 

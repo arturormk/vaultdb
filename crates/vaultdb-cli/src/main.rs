@@ -226,8 +226,9 @@ enum Cmd {
         #[command(flatten)]
         expect: Expect,
     },
-    /// Move or rename a note or attachment and update every link to it.
-    /// TO may be a folder ending in `/` (the name is kept).
+    /// Move or rename a note, attachment or folder and update every link to
+    /// what moved. For a file, TO may be an existing folder or end in `/`
+    /// (the name is kept); for a folder, TO is its new path.
     Mv {
         from: String,
         to: String,
@@ -240,7 +241,8 @@ enum Cmd {
         #[command(flatten)]
         expect: Expect,
     },
-    /// Delete a file into the vault's `.trash/` folder (or for good).
+    /// Delete a file or folder into the vault's `.trash/` folder (a file
+    /// also for good, with --permanent).
     Rm {
         path: String,
         /// Delete for good instead of moving it to `.trash/`.
@@ -811,13 +813,22 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             if cli.format == Format::Json {
                 writeln!(out, "{}", serde_json::to_string(&m)?)?;
             } else {
-                writeln!(
-                    out,
-                    "moved {} -> {} {}",
-                    safe(&m.path),
-                    safe(&m.new_path),
-                    m.revision
-                )?;
+                match &m.revision {
+                    Some(rev) => writeln!(
+                        out,
+                        "moved {} -> {} {rev}",
+                        safe(&m.path),
+                        safe(&m.new_path)
+                    )?,
+                    None => writeln!(
+                        out,
+                        "moved {} -> {} ({} file{})",
+                        safe(&m.path),
+                        safe(&m.new_path),
+                        m.files_moved,
+                        if m.files_moved == 1 { "" } else { "s" }
+                    )?,
+                }
                 for n in &m.updated_notes {
                     for l in &n.links {
                         writeln!(

@@ -63,6 +63,11 @@ pub enum Op {
         to: String,
         expected: String,
     },
+    /// Rename the folder `from`, with everything in it, to `to`, which must
+    /// not exist (missing parent folders are created). It must be the last
+    /// op that touches anything in either folder: earlier ops may write
+    /// files inside `from`, at their old paths.
+    MoveDir { from: String, to: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,6 +148,32 @@ fn join(vault: &Path, rel: &str) -> PathBuf {
     vault.join(rel)
 }
 
+/// Is `p` inside the folder `dir`?
+fn under(p: &str, dir: &str) -> bool {
+    p.len() > dir.len() && p.starts_with(dir) && p.as_bytes()[dir.len()] == b'/'
+}
+
+fn op_paths(op: &Op) -> Vec<&str> {
+    match op {
+        Op::Write { path, .. } | Op::Create { path, .. } | Op::Delete { path, .. } => vec![path],
+        Op::Move { from, to, .. } | Op::MoveDir { from, to } => vec![from, to],
+    }
+}
+
+impl Plan {
+    /// Where `rel` is once the plan's folder moves are done.
+    fn relocated(&self, rel: &str) -> String {
+        for e in self.entries.iter().filter(|e| e.kind == "movedir") {
+            if let Some(to) = &e.to
+                && under(rel, &e.path)
+            {
+                return format!("{to}{}", &rel[e.path.len()..]);
+            }
+        }
+        rel.to_string()
+    }
+}
+
 fn rel_parent(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
 }
@@ -209,6 +240,7 @@ fn commit_with(
         None => join(vault, p).exists(),
     };
     let mut changes: Vec<(String, Option<String>)> = Vec::new();
+    let mut moved_dirs: Vec<(String, String)> = Vec::new();
     for op in ops {
         let conflict = |path: &str, expected: Option<&str>, current: Option<String>| {
             Ok(Outcome::Conflict {
@@ -219,6 +251,16 @@ fn commit_with(
                 unresolved: vec![],
             })
         };
+        if let Some(p) = op_paths(op).into_iter().find(|p| {
+            moved_dirs
+                .iter()
+                .any(|(f, t)| !matches!(op, Op::MoveDir { .. }) && (under(p, f) || under(p, t)))
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{p}: changed after its folder was moved in the same change"),
+            ));
+        }
         match op {
             Op::Write {
                 path,
@@ -239,7 +281,7 @@ fn commit_with(
             }
             Op::Create { path, bytes } => {
                 if occupied(&state, path) {
-                    return conflict(path, None, at(&state, path)?);
+                    return conflict(path, None, at(&state, path).ok().flatten());
                 }
                 changes.push((path.clone(), Some(revision(bytes))));
             }
@@ -256,10 +298,21 @@ fn commit_with(
                     return conflict(from, Some(expected), cur);
                 }
                 if occupied(&state, to) {
-                    return conflict(to, None, at(&state, to)?);
+                    return conflict(to, None, at(&state, to).ok().flatten());
                 }
                 changes.push((from.clone(), None));
                 changes.push((to.clone(), Some(expected.clone())));
+            }
+            Op::MoveDir { from, to } => {
+                let src = join(vault, from);
+                let is_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
+                if !is_dir || state.contains_key(from) {
+                    return conflict(from, None, None);
+                }
+                if occupied(&state, to) {
+                    return conflict(to, None, at(&state, to).ok().flatten());
+                }
+                moved_dirs.push((from.clone(), to.clone()));
             }
         }
         for (p, s) in changes.drain(..) {
@@ -326,6 +379,17 @@ fn commit_with(
                     tmp: None,
                     expected: Some(expected.clone()),
                     new: Some(expected.clone()),
+                }
+            }
+            Op::MoveDir { from, to } => {
+                missing_dirs(vault, to, &mut plan.dirs);
+                Entry {
+                    kind: "movedir",
+                    path: from.clone(),
+                    to: Some(to.clone()),
+                    tmp: None,
+                    expected: None,
+                    new: None,
                 }
             }
         };
@@ -423,7 +487,7 @@ fn apply(
                 fsx::write_new(&tmp_of(e), bytes, Some(&join(vault, path)))?
             }
             Op::Create { bytes, .. } => fsx::write_new(&tmp_of(e), bytes, None)?,
-            Op::Delete { .. } | Op::Move { .. } => continue,
+            Op::Delete { .. } | Op::Move { .. } | Op::MoveDir { .. } => continue,
         }
         crash(hook, &format!("temp {i}"))?;
     }
@@ -494,6 +558,18 @@ fn apply(
                     }
                 }
             }
+            Op::MoveDir { to, .. } => {
+                let dest = join(vault, to);
+                match fsx::rename_noreplace(&abs, &dest) {
+                    Err(x) if x.kind() == io::ErrorKind::NotFound => Some((&e.path, None)),
+                    Err(x) if x.kind() == io::ErrorKind::AlreadyExists => Some((to.as_str(), None)),
+                    Err(x) => return Err(x),
+                    Ok(()) => {
+                        crash(hook, &format!("apply {i}"))?;
+                        None
+                    }
+                }
+            }
         };
         if let Some((path, current)) = conflict {
             let proposal = match op {
@@ -505,7 +581,7 @@ fn apply(
                 _ => None,
             };
             let expected = match op {
-                Op::Create { .. } => None,
+                Op::Create { .. } | Op::MoveDir { .. } => None,
                 Op::Move { to, .. } if to == path => None,
                 Op::Write { expected, .. }
                 | Op::Delete { expected, .. }
@@ -522,7 +598,16 @@ fn apply(
             });
         }
     }
-    for d in &dirs {
+    // The same folders, where they are now (a moved folder's files moved too).
+    let mut after: Vec<PathBuf> = Vec::new();
+    for e in &plan.entries {
+        for p in [Some(&e.path), e.to.as_ref()].into_iter().flatten() {
+            after.push(fsx::parent(&join(vault, &plan.relocated(p))).to_path_buf());
+        }
+    }
+    after.sort();
+    after.dedup();
+    for d in after.iter().filter(|d| d.is_dir()) {
         fsx::fsync_dir(d)?;
     }
     crash(hook, "synced")?;
@@ -539,9 +624,9 @@ fn apply(
     }
     for (i, e) in plan.entries.iter().enumerate() {
         let Some(t) = &e.tmp else { continue };
-        let t = join(vault, t);
+        let t = join(vault, &plan.relocated(t));
         if e.kind == "write" && cur_rev(&t)? != e.expected {
-            let c = fsx::keep_as_conflict(&t, &join(vault, &e.path))?;
+            let c = fsx::keep_as_conflict(&t, &join(vault, &plan.relocated(&e.path)))?;
             preserved.push(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into());
         } else if t.exists() {
             std::fs::remove_file(&t)?;
@@ -622,6 +707,7 @@ fn read_plan(jpath: &Path) -> io::Result<Plan> {
                     Some("create") => "create",
                     Some("delete") => "delete",
                     Some("move") => "move",
+                    Some("movedir") => "movedir",
                     _ => "unknown",
                 };
                 p.entries.push(Entry {
@@ -654,7 +740,12 @@ fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
     for e in plan.entries.iter().rev() {
         let abs = join(vault, &e.path);
         let tmp = e.tmp.as_deref().map(|t| join(vault, t));
-        let p = cur_rev(&abs)?;
+        // A moved folder is no file: its rule looks at the folders.
+        let p = if e.kind == "movedir" {
+            None
+        } else {
+            cur_rev(&abs)?
+        };
         let t = match &tmp {
             Some(t) => cur_rev(t)?,
             None => None,
@@ -720,6 +811,15 @@ fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
                     ));
                 }
             }
+            ("movedir", None) => {
+                let Some(to) = &e.to else { continue };
+                let dest = join(vault, to);
+                let moved = std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir());
+                if !abs.exists() && moved {
+                    fsx::rename_noreplace(&dest, &abs)?;
+                    fsx::fsync_dir(fsx::parent(&dest))?;
+                }
+            }
             _ => unresolved.push(format!("{}: unknown change {:?}", e.path, e.kind)),
         }
         fsx::fsync_dir(fsx::parent(&abs))?;
@@ -779,9 +879,9 @@ pub fn recover(vault: &Path, ops_dir: &Path, _lock: &VaultLock) -> io::Result<Re
         if plan.committed {
             for e in &plan.entries {
                 let Some(t) = &e.tmp else { continue };
-                let t = join(vault, t);
+                let t = join(vault, &plan.relocated(t));
                 if e.kind == "write" && t.exists() && cur_rev(&t)? != e.expected {
-                    let c = fsx::keep_as_conflict(&t, &join(vault, &e.path))?;
+                    let c = fsx::keep_as_conflict(&t, &join(vault, &plan.relocated(&e.path)))?;
                     out.unresolved.push(format!(
                         "{}: written to by another program while it was replaced; \
                          that write is kept in {}",
@@ -984,6 +1084,126 @@ mod tests {
             assert_eq!(journals(&ops), 0);
             std::fs::remove_dir_all(&v).unwrap();
         }
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    fn put(v: &Path, files: &[(&str, &str)]) {
+        for (p, c) in files {
+            std::fs::create_dir_all(fsx::parent(&v.join(p))).unwrap();
+            std::fs::write(v.join(p), c).unwrap();
+        }
+    }
+
+    fn sorted(files: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut v: Vec<_> = files
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_folder_move_with_link_rewrites_recovers_from_a_crash_anywhere() {
+        let old: &[(&str, &str)] = &[
+            ("Web/a.md", "[b](b.md) [h](../Home.md)\n"),
+            ("Web/b.md", "B\n"),
+            ("Web/.hidden/x.bin", "x\n"),
+            ("Home.md", "[[Web/a]]\n"),
+        ];
+        let new: &[(&str, &str)] = &[
+            ("Archive/2026/Web/a.md", "[b](b.md) [h](../../Home.md)\n"),
+            ("Archive/2026/Web/b.md", "B\n"),
+            ("Archive/2026/Web/.hidden/x.bin", "x\n"),
+            ("Home.md", "[[Archive/2026/Web/a]]\n"),
+        ];
+        let r = |s: &str| revision(s.as_bytes());
+        let plan = vec![
+            Op::Write {
+                path: "Home.md".into(),
+                expected: r(old[3].1),
+                bytes: new[3].1.as_bytes().to_vec(),
+            },
+            Op::Write {
+                path: "Web/a.md".into(),
+                expected: r(old[0].1),
+                bytes: new[0].1.as_bytes().to_vec(),
+            },
+            Op::MoveDir {
+                from: "Web".into(),
+                to: "Archive/2026/Web".into(),
+            },
+        ];
+        let mut steps = Vec::new();
+        let (v, ops) = vault("dir-steps");
+        put(&v, old);
+        commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
+            steps.push(s.to_string());
+            false
+        })
+        .unwrap();
+        assert_eq!(files(&v), sorted(new));
+        std::fs::remove_dir_all(&v).unwrap();
+        let committed = steps.iter().position(|s| s == "committed").unwrap();
+        for (n, step) in steps.iter().enumerate() {
+            let (v, ops) = vault(&format!("dir-crash-{n}"));
+            put(&v, old);
+            let mut k = 0;
+            let res = commit_with(&v, &ops, &lock(&ops), &plan, &mut |_| {
+                k += 1;
+                k == n + 1
+            });
+            assert!(res.is_err(), "{step}");
+            let rec = recover(&v, &ops, &lock(&ops)).unwrap();
+            assert!(rec.unresolved.is_empty(), "{step}: {rec:?}");
+            if n < committed {
+                assert_eq!(files(&v), sorted(old), "crash after {step}");
+                assert_eq!(dirs(&v), ["Web", "Web/.hidden"], "crash after {step}");
+            } else {
+                assert_eq!(files(&v), sorted(new), "crash after {step}");
+            }
+            assert_eq!(journals(&ops), 0);
+            std::fs::remove_dir_all(&v).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_move_onto_something_or_after_its_contents_changed_is_refused() {
+        let (v, ops) = vault("dir-refused");
+        put(&v, &[("Web/a.md", "A\n"), ("Old/x.md", "X\n")]);
+        let l = lock(&ops);
+        let out = commit(
+            &v,
+            &ops,
+            &l,
+            &[Op::MoveDir {
+                from: "Web".into(),
+                to: "Old".into(),
+            }],
+        )
+        .unwrap();
+        assert!(
+            matches!(&out, Outcome::Conflict { path, .. } if path == "Old"),
+            "{out:?}"
+        );
+        let e = commit(
+            &v,
+            &ops,
+            &l,
+            &[
+                Op::MoveDir {
+                    from: "Web".into(),
+                    to: "New".into(),
+                },
+                Op::Delete {
+                    path: "New/a.md".into(),
+                    expected: revision(b"A\n"),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(files(&v).len(), 2);
         std::fs::remove_dir_all(&v).unwrap();
     }
 

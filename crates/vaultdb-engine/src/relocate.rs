@@ -56,8 +56,10 @@ pub struct Mention {
 pub struct Moved {
     pub from: String,
     pub to: String,
-    /// The moved file's revision at its new path.
-    pub revision: String,
+    /// The moved file's revision at its new path (`None` for a folder).
+    pub revision: Option<String>,
+    /// How many files of the vault moved (1 for a file).
+    pub files: usize,
     /// Notes whose links were rewritten (the moved note itself included).
     pub updated: Vec<NoteLinks>,
     /// Links that could not be rewritten and now point nowhere (only with
@@ -76,10 +78,6 @@ pub struct Deleted {
     /// Notes that still link to it (those links are now unresolved).
     pub linked_from: Vec<String>,
     pub index_warning: Option<String>,
-}
-
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 fn ext_of(p: &str) -> String {
@@ -106,9 +104,20 @@ impl Vault {
         Ok(self.index.query(sql, usize::MAX)?.rows)
     }
 
-    /// Move or rename a file (a note or an attachment) and update the links
-    /// to it, all in one transaction. `to` may name a folder (ending in `/`
-    /// or existing): the file keeps its name there.
+    /// Check a folder path given for a move or delete: an existing folder
+    /// that is part of the vault, not the vault itself.
+    fn folder_ok(&self, rel: &str) -> Result<()> {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if !self.index.scan_options().includes_dir(name) {
+            return Err(Error::Protected(rel.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Move or rename a file (a note or an attachment) or a folder with
+    /// everything in it, and update the links to what moved, all in one
+    /// transaction. `to` may name an existing folder or end in `/`: what
+    /// moves keeps its name there.
     pub fn move_path(
         &mut self,
         from: &str,
@@ -116,68 +125,119 @@ impl Vault {
         expected: Option<&str>,
         opts: &MoveOptions,
     ) -> Result<Moved> {
+        let from = from.trim_end_matches('/');
         let from_full = self.resolve(from, false)?;
+        let is_dir = std::fs::symlink_metadata(&from_full).is_ok_and(|m| m.is_dir());
         let name = from.rsplit('/').next().unwrap_or(from);
-        let to = if to.ends_with('/') || self.root.join(to).is_dir() {
+        // A file given a folder goes into it. A folder's `to` is always its
+        // new path: "into" would be a guess, and agents write `Archive/X/`
+        // meaning the folder X itself.
+        let to = if is_dir {
+            to.trim_end_matches('/').to_string()
+        } else if to.ends_with('/') || self.root.join(to).is_dir() {
             format!("{}/{name}", to.trim_end_matches('/'))
         } else {
             to.to_string()
         };
         let to = to.trim_start_matches('/').to_string();
         let to_full = self.resolve(&to, false)?;
-        if ext_of(from) != ext_of(&to) {
+        if from == to {
+            return Err(Error::Refused(format!("{from:?} is already at {to:?}")));
+        }
+        if is_dir {
+            self.folder_ok(from)?;
+            self.folder_ok(&to)?;
+            if expected.is_some() {
+                return Err(Error::Refused(format!(
+                    "{from:?} is a folder: folders have no revision, leave expected_revision out"
+                )));
+            }
+            if to.starts_with(&format!("{from}/")) {
+                return Err(Error::Refused(format!(
+                    "cannot move the folder {from:?} into itself ({to:?})"
+                )));
+            }
+        } else if ext_of(from) != ext_of(&to) {
             return Err(Error::Refused(format!(
                 "cannot move {from:?} to {to:?}: keep the extension .{} (a move cannot change the file's type)",
                 ext_of(from)
             )));
         }
-        if from == to {
-            return Err(Error::InvalidPath(format!(
-                "{to}: the file is already there"
-            )));
-        }
         let lock = self.lock()?;
-        let (_, current) = vaultdb_write::fsx::read_rev(&from_full)
-            .map_err(io_err(from))?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
-        if let Some(exp) = expected
-            && exp != current
-        {
-            return Err(Error::Conflict {
-                path: from.into(),
-                expected: exp.into(),
-                current: Some(current),
-                proposal: None,
-            });
-        }
+        let current = if is_dir {
+            None
+        } else {
+            let (_, current) = vaultdb_write::fsx::read_rev(&from_full)
+                .map_err(io_err(from))?
+                .ok_or_else(|| Error::NotFound(from.to_string()))?;
+            if let Some(exp) = expected
+                && exp != current
+            {
+                return Err(Error::Conflict {
+                    path: from.into(),
+                    expected: exp.into(),
+                    current: Some(current),
+                    proposal: None,
+                });
+            }
+            Some(current)
+        };
         // A different case of the same name is the same file on some
-        // filesystems; anything else at `to` is someone else's file.
-        if to_full.exists() && !to.eq_ignore_ascii_case(from) {
-            return Err(Error::AlreadyExists(to));
+        // filesystems; anything else at `to` is someone else's, except an
+        // empty folder waiting for a folder (Obsidian leaves those behind).
+        if let Ok(m) = std::fs::symlink_metadata(&to_full)
+            && !to.eq_ignore_ascii_case(from)
+        {
+            let empty =
+                m.is_dir() && std::fs::read_dir(&to_full).is_ok_and(|mut d| d.next().is_none());
+            if is_dir && empty {
+                std::fs::remove_dir(&to_full).map_err(io_err(&to))?;
+            } else if is_dir && m.is_dir() {
+                return Err(Error::Refused(format!(
+                    "the folder {to:?} already exists and is not empty: new_path is the \
+                     moved folder's own new path, so to move {from:?} inside it, use \
+                     {:?}",
+                    format!("{to}/{name}")
+                )));
+            } else {
+                return Err(Error::AlreadyExists(to));
+            }
         }
-        // The links relation must describe the vault as it is now.
+        // The files and links relations must describe the vault as it is now.
         self.index.sync(false)?;
+        let paths: Vec<String> = self
+            .column("SELECT path FROM files")?
+            .iter()
+            .filter_map(|r| r.first().and_then(Json::as_str).map(String::from))
+            .collect();
+        let moved: HashMap<String, String> = if is_dir {
+            let prefix = format!("{from}/");
+            paths
+                .iter()
+                .filter_map(|p| {
+                    p.strip_prefix(&prefix)
+                        .map(|rest| (p.clone(), format!("{to}/{rest}")))
+                })
+                .collect()
+        } else {
+            [(from.to_string(), to.clone())].into()
+        };
 
         let mut ops: Vec<TxnOp> = Vec::new();
         let mut updated: Vec<NoteLinks> = Vec::new();
         let mut unfixed: Vec<String> = Vec::new();
         let mut from_rev = current.clone();
         if opts.update_links {
-            let paths: Vec<String> = self
-                .column("SELECT path FROM files")?
-                .iter()
-                .filter_map(|r| r.first().and_then(Json::as_str).map(String::from))
-                .collect();
             let before = Resolver::new(paths.iter().map(String::as_str));
             let after = Resolver::new(
                 paths
                     .iter()
-                    .map(|p| if p == from { to.as_str() } else { p.as_str() }),
+                    .map(|p| moved.get(p).map_or(p.as_str(), String::as_str)),
             );
-            let moved: HashMap<String, String> = [(from.to_string(), to.clone())].into();
-            // Notes that link to the file, the note itself, and notes with a
-            // link the new name could make ambiguous.
-            let new_stem = stem_of(&to).to_lowercase();
+            // Notes that link to what moved, the moved notes themselves, and
+            // notes with a link a new name or path could redirect.
+            let new_stems: std::collections::HashSet<String> =
+                moved.values().map(|p| stem_of(p).to_lowercase()).collect();
             let mut sources: Vec<String> = self
                 .column(
                     "SELECT DISTINCT path, target, resolved FROM links WHERE status = 'resolved'",
@@ -185,13 +245,12 @@ impl Vault {
                 .iter()
                 .filter(|r| {
                     let t = r[1].as_str().unwrap_or("");
-                    r[2].as_str() == Some(from) || stem_of(t).to_lowercase() == new_stem
+                    r[2].as_str().is_some_and(|x| moved.contains_key(x))
+                        || new_stems.contains(&stem_of(t).to_lowercase())
                 })
                 .filter_map(|r| r[0].as_str().map(String::from))
                 .collect();
-            if is_md(from) {
-                sources.push(from.to_string());
-            }
+            sources.extend(moved.keys().filter(|p| is_md(p)).cloned());
             sources.sort();
             sources.dedup();
             for src in &sources {
@@ -204,11 +263,7 @@ impl Vault {
                 let Ok(text) = String::from_utf8(bytes) else {
                     continue;
                 };
-                let src_after = if src == from {
-                    to.as_str()
-                } else {
-                    src.as_str()
-                };
+                let src_after = moved.get(src).map_or(src.as_str(), String::as_str);
                 let r = relink(&text, src, src_after, &before, &after, &moved);
                 for u in &r.unfixed {
                     unfixed.push(format!("{src} line {}: {} ({})", u.line, u.text, u.reason));
@@ -223,7 +278,7 @@ impl Vault {
                     bytes: r.content.into_bytes(),
                 });
                 if src == from {
-                    from_rev = new_rev.clone();
+                    from_rev = Some(new_rev.clone());
                 }
                 updated.push(NoteLinks {
                     path: src_after.to_string(),
@@ -238,19 +293,26 @@ impl Vault {
                 });
             }
         }
-        ops.push(TxnOp::Move {
-            from: from.to_string(),
-            to: to.clone(),
-            expected: from_rev.clone(),
+        ops.push(match &from_rev {
+            Some(rev) => TxnOp::Move {
+                from: from.to_string(),
+                to: to.clone(),
+                expected: rev.clone(),
+            },
+            None => TxnOp::MoveDir {
+                from: from.to_string(),
+                to: to.clone(),
+            },
         });
         self.commit(&lock, &ops)?;
         drop(lock);
         let index_warning = self.index.sync(false).err().map(|e| e.to_string());
-        let mentions = self.mentions(from, &to);
+        let mentions = self.mentions(from, &to, is_dir);
         Ok(Moved {
             from: from.to_string(),
             to,
             revision: from_rev,
+            files: moved.len(),
             updated,
             unfixed,
             mentions,
@@ -258,57 +320,87 @@ impl Vault {
         })
     }
 
-    /// Delete a file: into the vault's `.trash/` folder (keeping its path
-    /// there), or permanently. Links to it are left as they are.
+    /// Delete a file or a folder: into the vault's `.trash/` folder (keeping
+    /// its path there), or, for a file, permanently. Links to it are left as
+    /// they are.
     pub fn delete_path(
         &mut self,
         rel: &str,
         expected: Option<&str>,
         permanent: bool,
     ) -> Result<Deleted> {
+        let rel = rel.trim_end_matches('/');
         let full = self.resolve(rel, false)?;
-        let lock = self.lock()?;
-        let (_, current) = vaultdb_write::fsx::read_rev(&full)
-            .map_err(io_err(rel))?
-            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
-        if let Some(exp) = expected
-            && exp != current
-        {
-            return Err(Error::Conflict {
-                path: rel.into(),
-                expected: exp.into(),
-                current: Some(current),
-                proposal: None,
-            });
+        let is_dir = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir());
+        if is_dir {
+            self.folder_ok(rel)?;
+            if permanent {
+                return Err(Error::Refused(format!(
+                    "{rel:?} is a folder: VaultDB moves folders to {TRASH}/ only; \
+                     leave permanent out (empty the trash in Obsidian to delete for good)"
+                )));
+            }
+            if expected.is_some() {
+                return Err(Error::Refused(format!(
+                    "{rel:?} is a folder: folders have no revision, leave expected_revision out"
+                )));
+            }
         }
+        let lock = self.lock()?;
+        let current = if is_dir {
+            None
+        } else {
+            let (_, current) = vaultdb_write::fsx::read_rev(&full)
+                .map_err(io_err(rel))?
+                .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+            if let Some(exp) = expected
+                && exp != current
+            {
+                return Err(Error::Conflict {
+                    path: rel.into(),
+                    expected: exp.into(),
+                    current: Some(current),
+                    proposal: None,
+                });
+            }
+            Some(current)
+        };
         let trash = if permanent {
             None
         } else {
-            Some(self.trash_path(rel)?)
+            Some(self.trash_path(rel, is_dir)?)
         };
-        let op = match &trash {
-            None => TxnOp::Delete {
+        let op = match (&trash, current) {
+            (None, Some(current)) => TxnOp::Delete {
                 path: rel.to_string(),
                 expected: current,
             },
-            Some(t) => TxnOp::Move {
+            (Some(t), Some(current)) => TxnOp::Move {
                 from: rel.to_string(),
                 to: t.clone(),
                 expected: current,
             },
+            (Some(t), None) => TxnOp::MoveDir {
+                from: rel.to_string(),
+                to: t.clone(),
+            },
+            (None, None) => unreachable!("permanent folder deletes are refused above"),
         };
         self.commit(&lock, &[op])?;
         drop(lock);
-        let linked_from = self
-            .column(&format!(
-                "SELECT DISTINCT path FROM links WHERE resolved = {} AND path <> {} ORDER BY path",
-                quote(rel),
-                quote(rel)
-            ))
+        // Notes that stay and link to what was deleted (read before the
+        // index catches up with the delete).
+        let prefix = format!("{rel}/");
+        let gone = |p: &str| p == rel || (is_dir && p.starts_with(&prefix));
+        let mut linked_from: Vec<String> = self
+            .column("SELECT DISTINCT path, resolved FROM links WHERE status = 'resolved'")
             .unwrap_or_default()
             .iter()
-            .filter_map(|r| r.first().and_then(Json::as_str).map(String::from))
+            .filter(|r| r[1].as_str().is_some_and(gone))
+            .filter_map(|r| r[0].as_str().filter(|p| !gone(p)).map(String::from))
             .collect();
+        linked_from.sort();
+        linked_from.dedup();
         let index_warning = self.index.sync(false).err().map(|e| e.to_string());
         Ok(Deleted {
             path: rel.to_string(),
@@ -319,7 +411,7 @@ impl Vault {
     }
 
     /// A free path for `rel` under `.trash/`: `Name.md`, `Name 1.md`, …
-    fn trash_path(&self, rel: &str) -> Result<String> {
+    fn trash_path(&self, rel: &str, is_dir: bool) -> Result<String> {
         let trash = self.root.join(TRASH);
         if std::fs::symlink_metadata(&trash)
             .is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink())
@@ -338,7 +430,7 @@ impl Vault {
         }
         let (dir, name) = rel.rsplit_once('/').map_or(("", rel), |(d, n)| (d, n));
         let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            Some((s, e)) if !s.is_empty() && !is_dir => (s, format!(".{e}")),
             _ => (name, String::new()),
         };
         let prefix = if dir.is_empty() {
@@ -404,8 +496,21 @@ impl Vault {
     /// Plain mentions of the old name (or, for a move that keeps the name,
     /// the old folder and name) left in the vault's notes. Occurrences that
     /// are part of the new name or path do not count.
-    fn mentions(&self, from: &str, to: &str) -> Vec<Mention> {
-        let (old, new) = if stem_of(from) != stem_of(to) {
+    fn mentions(&self, from: &str, to: &str, is_dir: bool) -> Vec<Mention> {
+        let name = |p: &str| {
+            if is_dir {
+                p.rsplit('/').next().unwrap_or(p).to_string()
+            } else {
+                stem_of(p).to_string()
+            }
+        };
+        let (old, new) = if is_dir && name(from) != name(to) {
+            (name(from), name(to))
+        } else if is_dir && from.contains('/') {
+            (from.to_string(), to.to_string())
+        } else if is_dir {
+            return Vec::new();
+        } else if stem_of(from) != stem_of(to) {
             (stem_of(from).to_string(), stem_of(to).to_string())
         } else if from.contains('/') {
             (strip_ext(from), strip_ext(to))
@@ -477,7 +582,7 @@ fn op_path(op: &TxnOp) -> String {
         TxnOp::Write { path, .. } | TxnOp::Create { path, .. } | TxnOp::Delete { path, .. } => {
             path.clone()
         }
-        TxnOp::Move { from, .. } => from.clone(),
+        TxnOp::Move { from, .. } | TxnOp::MoveDir { from, .. } => from.clone(),
     }
 }
 

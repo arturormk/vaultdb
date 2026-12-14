@@ -426,7 +426,7 @@ fn renaming_a_note_updates_every_link_in_one_change() {
     );
     assert_eq!(
         m.revision,
-        vaultdb_core::revision(own.as_bytes()),
+        Some(vaultdb_core::revision(own.as_bytes())),
         "the moved note's revision"
     );
     // The index is current: nothing points at the old name, the new one is there.
@@ -590,4 +590,84 @@ fn deletes_go_to_the_trash_and_report_links_left_behind() {
         v.delete_path("Projects/Beta.md", None, true).unwrap_err(),
         Error::NotFound(_)
     ));
+}
+
+#[test]
+fn folders_move_and_rename_with_everything_in_them() {
+    let (t, mut v) = vault("folders");
+    let opts = vaultdb_engine::MoveOptions::default();
+    std::fs::create_dir_all(t.0.join("Projects/.cache")).unwrap();
+    std::fs::write(t.0.join("Projects/.cache/x.bin"), "x").unwrap();
+    let home = read(&t, "Home.md");
+    // Into another folder: links written as a path suffix still resolve; the
+    // moved notes' relative links get one more `../`.
+    // A folder's target is its own new path, a trailing `/` or not.
+    let m = v
+        .move_path("Projects", "Work/Projects/", None, &opts)
+        .unwrap();
+    assert_eq!(m.to, "Work/Projects");
+    assert_eq!(m.revision, None);
+    assert_eq!(m.files, 4, "three notes and the conflict copy");
+    assert_eq!(
+        read(&t, "Home.md"),
+        home,
+        "[[Projects/Alpha]] still finds it"
+    );
+    assert!(read(&t, "Work/Projects/Alpha.md").contains("Back to [Home](../../Home.md)."));
+    assert!(
+        t.0.join("Work/Projects/.cache/x.bin").exists(),
+        "unindexed files move too"
+    );
+    assert!(!t.0.join("Projects").exists());
+    assert_eq!(broken(&v), json!([]));
+    // Renamed: `[[Projects/Alpha]]` no longer resolves, and it was not the
+    // full path, so it gets the shortest form; a full path stays full.
+    v.create("Index.md", "[[Work/Projects/Beta]]\n").unwrap();
+    v.move_path("Work/Projects", "Work/Active", None, &opts)
+        .unwrap();
+    assert!(read(&t, "Home.md").contains("[[Alpha|Alpha]]"));
+    assert_eq!(read(&t, "Index.md"), "[[Work/Active/Beta]]\n");
+    assert_eq!(broken(&v), json!([]));
+    // Refusals.
+    for (from, to) in [
+        ("Work", "Work/Active/Inner"),
+        ("Work", "Home.md"),
+        ("Work", ".obsidian/x"),
+    ] {
+        assert!(
+            v.move_path(from, to, None, &opts).is_err(),
+            "{from} -> {to}"
+        );
+    }
+    // An existing folder: taken over if empty, refused with advice if not.
+    std::fs::create_dir_all(t.0.join("Empty")).unwrap();
+    v.move_path("Work/Active", "Empty", None, &opts).unwrap();
+    assert!(t.0.join("Empty/Alpha.md").exists());
+    let e = v.move_path("Empty", "People", None, &opts).unwrap_err();
+    assert!(e.to_string().contains("\"People/Empty\""), "{e}");
+    v.move_path("Empty", "Work/Active", None, &opts).unwrap();
+    let e = v
+        .move_path("Work", "Elsewhere", Some("blake3:x"), &opts)
+        .unwrap_err();
+    assert!(e.to_string().contains("folders have no revision"), "{e}");
+    assert!(t.0.join("Work/Active/Alpha.md").exists());
+}
+
+#[test]
+fn folders_are_deleted_into_the_trash_only() {
+    let (t, mut v) = vault("folder-delete");
+    let e = v.delete_path("People", None, true).unwrap_err();
+    assert!(matches!(e, Error::Refused(_)), "{e}");
+    let d = v.delete_path("People/", None, false).unwrap();
+    assert_eq!(d.trash.as_deref(), Some(".trash/People"));
+    assert_eq!(d.linked_from, ["Home.md"]);
+    assert!(t.0.join(".trash/People/Ana.md").exists());
+    assert_eq!(
+        rows(&v, "SELECT count(*) FROM files WHERE path LIKE 'People/%'"),
+        json!([[0]])
+    );
+    std::fs::create_dir_all(t.0.join("People")).unwrap();
+    std::fs::write(t.0.join("People/Ben.md"), "Ben\n").unwrap();
+    let d = v.delete_path("People", None, false).unwrap();
+    assert_eq!(d.trash.as_deref(), Some(".trash/People 1"));
 }

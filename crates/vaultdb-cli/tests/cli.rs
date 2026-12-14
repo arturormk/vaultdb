@@ -527,6 +527,20 @@ fn move_and_delete_commands() {
         Some(2),
         "the trash is not part of the vault"
     );
+    // Folders: moved with everything in them; deleted into the trash only.
+    let o = vaultdb(&vault, &["mv", "Projects", "Work/Projects"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.starts_with("moved Projects -> Work/Projects (3 files)"),
+        "{out}"
+    );
+    assert!(vault.join("Work/Projects/Alpha.md").exists());
+    let o = vaultdb(&vault, &["rm", "--permanent", "Work"]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = vaultdb(&vault, &["rm", "Work"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(vault.join(".trash/Work/Projects/Alpha.md").exists());
     let o = vaultdb(&vault, &["rm", "--permanent", "Archive/Plan.md"]);
     assert!(o.status.success());
     assert!(!vault.join("Archive/Plan.md").exists());
