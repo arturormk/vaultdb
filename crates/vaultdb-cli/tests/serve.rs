@@ -120,6 +120,7 @@ fn mcp_over_stdio() {
         names,
         [
             "create_note",
+            "grep",
             "query",
             "read_note",
             "replace_note",
@@ -188,6 +189,20 @@ fn mcp_over_stdio() {
         "{r}"
     );
     assert_eq!(r["hits"][0]["path"], "Projects/Alpha.md");
+
+    // grep: an exact substring full of regex characters, search-shaped hits.
+    let (err, r) = s.call("grep", json!({"pattern": "[ ] budget", "context": 0}));
+    assert!(!err, "{r}");
+    assert_eq!(
+        r["hits"],
+        json!([{"path": "Projects/Alpha.md", "heading": "Risks", "line": 13, "line_start": 13,
+                "line_end": 13, "snippet": "- [[ ] budget] review #finance"}])
+    );
+    let (err, msg) = s.call("grep", json!({"pattern": "(", "regex": true}));
+    assert!(
+        err && msg.as_str().unwrap().contains("invalid regular expression"),
+        "{msg}"
+    );
 
     // The body alone: everything after the frontmatter, even past a `---`
     // divider in the text (stripping it by hand is where clients go wrong).

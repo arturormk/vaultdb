@@ -121,7 +121,8 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 | `vaultdb index [--full] [--rebuild]` | Update the index and report what changed. `--full` re-hashes every file; `--rebuild` starts from scratch. |
 | `vaultdb info` | Vault and index status: files, notes, frontmatter errors, links, unresolved links, conflict copies. |
 | `vaultdb query "<sql>" [--limit N] [--explain]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. |
-| `vaultdb search "<words>" [-w "<condition>"] [--limit N]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
+| `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
+| `vaultdb grep "<text>" [-E] [-s] [-w "<condition>"] [--context N] [--limit N]` | Lines of notes that contain the text exactly, ignoring case: `-E` for a regular expression, `-s` to match case. A fallback for what search cannot express; see [Grep](#grep). |
 | `vaultdb read <path> [--body]` | Print a file, or with `--body` only the text after its frontmatter. With `--format json`: path, revision, properties, `body_line`, and the content or body. |
 
 ```text
@@ -280,6 +281,30 @@ Monitors/Force video mode.md:6-8 § Steps  (in text; missing 4K)
   Restrict a search with `-w`, using SQL on documents:
   `vaultdb search "deadline" -w "folder = 'Projects' AND status = 'active'"`.
 
+### Grep
+
+`grep` reads the notes themselves, line by line, like `grep -i`. Search
+should come first: it handles word forms, accents, both languages and
+identifiers such as `HDMI-A-1`, and it ranks by relevance. Grep is for what
+search cannot express:
+
+- regular expressions: `vaultdb grep -E '\b192\.168\.1\.\d+\b'`;
+- exact punctuation: `vaultdb grep 'foo(bar)'`;
+- a substring inside a longer word.
+
+```text
+$ vaultdb grep "[ ] budget"
+Projects/Alpha.md:13 § Risks
+      12
+  >   13  - [[ ] budget] review #finance
+```
+
+Each hit gives the note, the section heading, the matching line (`>`) and the
+lines around it (`--context`, default 1), with the match in `[brackets]`.
+Patterns use Rust's `regex` syntax, which cannot hang on any pattern. Matches
+are capped (`--limit`, default 50); the counts still cover every match. Exit
+code 1 means no match.
+
 ### Helping search find your notes
 
 Search weighs a note's title most, then its frontmatter properties (3× the
@@ -382,6 +407,7 @@ its real address and token path filled in.
 |---|---|---|
 | `vault_info` | read | Note count, folders, every frontmatter property with how often it is used, its kinds and common values, common tags, unresolved links, conflict copies. Agents should call this first. |
 | `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
+| `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |

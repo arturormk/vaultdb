@@ -16,7 +16,7 @@ VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a da
 The files are the data; there is no fixed schema: frontmatter properties are discovered as \
 they are used. Start with vault_info to see which properties, folders and tags exist. Use \
 query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
-read one note. To see what a folder holds, query its notes with any summary-like property \
+read one note; grep only as a fallback, for regular expressions or exact punctuation. To see what a folder holds, query its notes with any summary-like property \
 vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Projects' OR folder LIKE \
 'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
 file changes), create_note, replace_note. Every change to an existing note needs the \
@@ -151,6 +151,30 @@ impl VaultMcp {
     ) -> Result<Json<ops::SearchOut>, String> {
         self.note("search", &ctx, &format!("{:?}", a.query));
         self.run("search", a, ops::search).await
+    }
+
+    #[tool(
+        description = "Fallback to search: find lines in the vault's notes that contain an \
+                       exact substring, or match a regular expression (regex: true), read from \
+                       the files. Use search first: it handles words, word forms, accents, \
+                       both languages, identifiers, paths, IPs and flags, and ranks by \
+                       relevance. Use grep only for what search cannot express: regular \
+                       expressions, exact punctuation (\"foo(bar)\", \"a=b;c\"), or a \
+                       substring inside a longer word. Case is ignored unless \
+                       case_sensitive. Hits give path, section heading, line, and context \
+                       lines with the match in [brackets], like search hits. Results are \
+                       capped (limit); `truncated` and the counts say how many matches \
+                       exist. Optional `where` restricts to notes matching a VaultDB SQL \
+                       condition on documents.",
+        annotations(read_only_hint = true)
+    )]
+    async fn grep(
+        &self,
+        Parameters(a): Parameters<ops::GrepArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::GrepOut>, String> {
+        self.note("grep", &ctx, &format!("{:?}", a.pattern));
+        self.run("grep", a, ops::grep).await
     }
 
     #[tool(

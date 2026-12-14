@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use vaultdb_engine::{Error, Match, Op, Vault, Written, yaml_value};
+use vaultdb_engine::{Error, GrepOptions, Match, Op, Vault, Written, yaml_value};
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,6 +40,7 @@ impl From<Error> for Failure {
             | Error::OutsideVault(_)
             | Error::Protected(_)
             | Error::NotText(_)
+            | Error::BadPattern(_)
             | Error::Edit { .. }
             | Error::AlreadyExists(_) => Kind::BadRequest,
             Error::NotFound(_) => Kind::NotFound,
@@ -311,6 +312,81 @@ pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
     })
 }
 
+// ---------------------------------------------------------------- grep
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GrepArgs {
+    /// Text to find, as written (a substring of a line), or a regular
+    /// expression with regex: true.
+    pub pattern: String,
+    /// Treat pattern as a regular expression (Rust regex syntax; one line at a time).
+    pub regex: Option<bool>,
+    /// Match case exactly (default: ignore case).
+    pub case_sensitive: Option<bool>,
+    /// Optional VaultDB SQL condition on documents, e.g. "folder = 'Projects'".
+    #[serde(rename = "where")]
+    pub condition: Option<String>,
+    /// Lines of context before and after each match (default 1, at most 5).
+    pub context: Option<i64>,
+    /// Maximum matches returned (default 50, at most 1000).
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GrepHitOut {
+    pub path: String,
+    /// Section holding the line ("" before the first heading and in the frontmatter).
+    pub heading: String,
+    /// The matching line.
+    pub line: i64,
+    /// Lines shown in the snippet.
+    pub line_start: i64,
+    pub line_end: i64,
+    /// Those lines, matches in [brackets].
+    pub snippet: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GrepOut {
+    pub hits: Vec<GrepHitOut>,
+    /// Matching lines in all notes searched (more than hits when truncated).
+    pub matches: i64,
+    /// Notes with a match.
+    pub notes: i64,
+    pub notes_searched: i64,
+    /// More matches than the limit: narrow the pattern or use `where`.
+    pub truncated: bool,
+}
+
+pub fn grep(v: &mut Vault, a: GrepArgs) -> Res<GrepOut> {
+    let r = v.grep(&GrepOptions {
+        pattern: &a.pattern,
+        regex: a.regex.unwrap_or(false),
+        case_sensitive: a.case_sensitive.unwrap_or(false),
+        filter: a.condition.as_deref(),
+        context: a.context.unwrap_or(1).clamp(0, 5) as usize,
+        limit: limit(a.limit, 50),
+    })?;
+    Ok(GrepOut {
+        matches: r.matches as i64,
+        notes: r.notes as i64,
+        notes_searched: r.notes_searched as i64,
+        truncated: r.truncated,
+        hits: r
+            .hits
+            .into_iter()
+            .map(|h| GrepHitOut {
+                path: h.path,
+                heading: h.heading,
+                line: h.line as i64,
+                line_start: h.line_start as i64,
+                line_end: h.line_end as i64,
+                snippet: h.snippet,
+            })
+            .collect(),
+    })
+}
+
 // ---------------------------------------------------------------- writes
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -438,6 +514,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "vault_info" => run(v, args, info),
         "query" => run(v, args, query),
         "search" => run(v, args, search),
+        "grep" => run(v, args, grep),
         "read_note" => run(v, args, read_note),
         "update_properties" => run(v, args, update_properties),
         "create_note" => run(v, args, create_note),
@@ -454,6 +531,7 @@ pub const OPERATIONS: &[&str] = &[
     "vault_info",
     "query",
     "search",
+    "grep",
     "read_note",
     "update_properties",
     "create_note",

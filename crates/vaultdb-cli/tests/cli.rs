@@ -142,6 +142,56 @@ fn index_query_search_info() {
         Some(0)
     );
 
+    // grep: literal by default, regex on request, `where`, caps and counts.
+    let o = vaultdb(&vault, &["grep", "[ ] budget"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(text.starts_with("Projects/Alpha.md:13 § Risks\n"), "{text}");
+    assert!(
+        text.contains("  >   13  - [[ ] budget] review #finance"),
+        "{text}"
+    );
+    let r = json(&vaultdb(
+        &vault,
+        &[
+            "--format",
+            "json",
+            "grep",
+            "-E",
+            r"\[\[\w+\]\]",
+            "--limit",
+            "2",
+        ],
+    ));
+    assert_eq!(
+        (
+            r["truncated"].as_bool(),
+            r["hits"].as_array().unwrap().len()
+        ),
+        (Some(true), 2)
+    );
+    assert!(r["matches"].as_u64().unwrap() > 2, "{r}");
+    let r = json(&vaultdb(
+        &vault,
+        &[
+            "--format",
+            "json",
+            "grep",
+            "-w",
+            "folder = 'People'",
+            "alpha",
+        ],
+    ));
+    assert_eq!(
+        (r["notes"].as_u64(), r["hits"][0]["path"].as_str()),
+        (Some(1), Some("People/Ana.md"))
+    );
+    assert_eq!(
+        vaultdb(&vault, &["grep", "-s", "ALPHA"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(vaultdb(&vault, &["grep", "-E", "("]).status.code(), Some(2));
+
     // Errors: exit code 2, message on stderr, nothing written.
     let o = vaultdb(&vault, &["query", "DELETE FROM documents"]);
     assert_eq!(o.status.code(), Some(2));

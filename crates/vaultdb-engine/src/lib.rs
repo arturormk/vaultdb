@@ -8,10 +8,13 @@
 //! - a write returns only after the index reflects it (read-your-writes), and a
 //!   write that did not happen is never reported as done (C14).
 
+mod grep;
+
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+pub use grep::{GrepHit, GrepOptions, GrepResult};
 use serde_json::Value as Json;
 use vaultdb_index::{Index, Info, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
@@ -37,6 +40,8 @@ pub enum Error {
     AlreadyExists(String),
     #[error("{0:?} is not UTF-8 text")]
     NotText(String),
+    #[error("grep: {0}")]
+    BadPattern(String),
     #[error("cannot edit {path:?}: {reason}")]
     Edit { path: String, reason: String },
     #[error(
@@ -161,6 +166,43 @@ impl Vault {
 
     pub fn info(&self) -> Result<Info> {
         Ok(self.index.info()?)
+    }
+
+    /// Exact-substring or regular-expression search over the vault's notes,
+    /// read from disk (the index only lists them and applies `filter`).
+    pub fn grep(&self, o: &GrepOptions) -> Result<GrepResult> {
+        let re = grep::compile(o).map_err(Error::BadPattern)?;
+        let sql = match o.filter {
+            Some(f) => format!("SELECT path FROM documents WHERE {f} ORDER BY path"),
+            None => "SELECT path FROM documents ORDER BY path".to_string(),
+        };
+        let paths = self.index.query(&sql, usize::MAX)?;
+        let mut r = GrepResult::default();
+        for row in &paths.rows {
+            let Some(rel) = row.first().and_then(Json::as_str) else {
+                continue;
+            };
+            // Same checks as `read`; a note gone since the last sync, too
+            // large, or not UTF-8 is skipped.
+            let Ok(full) = self.resolve(rel, true) else {
+                continue;
+            };
+            if std::fs::metadata(&full).map_or(true, |m| m.len() > grep::MAX_FILE) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&full) else {
+                continue;
+            };
+            r.notes_searched += 1;
+            let room = o.limit.saturating_sub(r.hits.len());
+            let n = grep::scan(&re, rel, &content, o.context, room, &mut r.hits);
+            if n > 0 {
+                r.notes += 1;
+                r.matches += n;
+            }
+        }
+        r.truncated = r.matches > r.hits.len();
+        Ok(r)
     }
 
     /// Check a vault-relative path and return the absolute one. The file may

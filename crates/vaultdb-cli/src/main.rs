@@ -14,7 +14,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
-use vaultdb_engine::{Error as EngineError, Match, Op, Options, Value, Vault, Written};
+use vaultdb_engine::{
+    Error as EngineError, GrepOptions, Match, Op, Options, Value, Vault, Written,
+};
 
 #[derive(Parser)]
 #[command(
@@ -88,6 +90,25 @@ enum Cmd {
         /// Match notes with any of the words, instead of every group.
         #[arg(long)]
         any: bool,
+    },
+    /// Find lines containing a substring (or matching --regex) in the vault's
+    /// notes. For words, prefer `search`.
+    Grep {
+        pattern: String,
+        /// The pattern is a regular expression.
+        #[arg(long, short = 'E')]
+        regex: bool,
+        /// Match case exactly.
+        #[arg(long, short = 's')]
+        case_sensitive: bool,
+        /// VaultDB SQL condition on documents, e.g. "folder = 'Projects'".
+        #[arg(long, short = 'w')]
+        r#where: Option<String>,
+        /// Lines of context around each match.
+        #[arg(long, default_value_t = 1)]
+        context: usize,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
     },
     /// Serve the vault over MCP (stdio, or streamable HTTP at /mcp) and a JSON
     /// API (/api), keeping the index current as files change.
@@ -291,7 +312,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut vault = Vault::open(&cli.vault, opts)?;
     let reads_index = matches!(
         cli.cmd,
-        Cmd::Index { .. } | Cmd::Query { .. } | Cmd::Search { .. } | Cmd::Info
+        Cmd::Index { .. } | Cmd::Query { .. } | Cmd::Search { .. } | Cmd::Grep { .. } | Cmd::Info
     );
     let report = if reads_index {
         let full = matches!(cli.cmd, Cmd::Index { full: true, .. });
@@ -438,6 +459,65 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
             // Exit code 1: no note matches the whole query (partial hits or none).
             if r.hits.is_empty() || r.partial {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Cmd::Grep {
+            pattern,
+            regex,
+            case_sensitive,
+            r#where,
+            context,
+            limit,
+        } => {
+            let r = vault.grep(&GrepOptions {
+                pattern: &pattern,
+                regex,
+                case_sensitive,
+                filter: r#where.as_deref(),
+                context,
+                limit,
+            })?;
+            if cli.format == Format::Json {
+                let hits: Vec<Json> = r
+                    .hits
+                    .iter()
+                    .map(|h| {
+                        json!({ "path": h.path, "heading": h.heading, "line": h.line,
+                                "line_start": h.line_start, "line_end": h.line_end, "snippet": h.snippet })
+                    })
+                    .collect();
+                let v = json!({ "hits": hits, "matches": r.matches, "notes": r.notes,
+                                "notes_searched": r.notes_searched, "truncated": r.truncated });
+                writeln!(out, "{v}")?;
+            } else {
+                for h in &r.hits {
+                    let head = if h.heading.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" § {}", safe(&h.heading))
+                    };
+                    writeln!(out, "{}:{}{head}", safe(&h.path), h.line)?;
+                    for (i, text) in h.snippet.split('\n').enumerate() {
+                        let n = h.line_start + i;
+                        let mark = if n == h.line { '>' } else { ' ' };
+                        writeln!(out, "  {mark} {n:>4}  {}", safe(text))?;
+                    }
+                }
+                if r.truncated {
+                    writeln!(
+                        out,
+                        "showing {} of {} matches in {} notes (use --limit, or narrow with -w)",
+                        r.hits.len(),
+                        r.matches,
+                        r.notes
+                    )?;
+                }
+                if r.hits.is_empty() {
+                    writeln!(out, "no matches in {} notes", r.notes_searched)?;
+                }
+            }
+            if r.hits.is_empty() {
                 return Ok(ExitCode::from(1));
             }
         }
