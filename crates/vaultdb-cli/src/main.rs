@@ -18,7 +18,7 @@ use vaultdb_engine::{
     BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, MoveOptions, Op, Options,
     Value, Vault, Written,
 };
-use vaultdb_server::ops::{BodyEditArg, DeleteOut, MoveOut};
+use vaultdb_server::ops::{AttachOut, BodyEditArg, DeleteOut, MoveOut, ReplaceFileOut};
 
 #[derive(Parser)]
 #[command(
@@ -250,6 +250,27 @@ enum Cmd {
         permanent: bool,
         #[command(flatten)]
         expect: Expect,
+    },
+    /// Store a local file (image, PDF, ...) in the vault at exactly PATH,
+    /// never replacing anything; or, with --replace, give the attachment at
+    /// PATH a new version of the same type (the old one goes to `.trash/`).
+    Attach {
+        /// The local file to read.
+        file: std::path::PathBuf,
+        /// Where it goes in the vault, name and extension included.
+        path: String,
+        /// Replace the file at PATH, which must be at this revision.
+        #[arg(long, value_name = "REVISION", conflicts_with = "embed_in")]
+        replace: Option<String>,
+        /// Also embed it (`![[…]]`) in this note, in the same change.
+        #[arg(long, value_name = "NOTE", requires = "note_revision")]
+        embed_in: Option<String>,
+        /// The note's revision (required with --embed-in).
+        #[arg(long, value_name = "REVISION")]
+        note_revision: Option<String>,
+        /// Put the embed at the end of this section of the note.
+        #[arg(long, requires = "embed_in")]
+        heading: Option<String>,
     },
     /// Replace a whole file with standard input.
     Write {
@@ -623,7 +644,38 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             };
             if let [path] = paths.as_slice() {
-                let d = vault.read(path)?;
+                let d = match vault.read(path) {
+                    // Not text (an image, a PDF): its details instead.
+                    Err(vaultdb_engine::Error::NotText(_)) => {
+                        let f = vault.file_info(path)?;
+                        let dims = f.dimensions.map(|(w, h)| format!("{w}x{h}"));
+                        if cli.format == Format::Json {
+                            let mut v = json!({ "path": f.path, "revision": f.revision,
+                                "size": f.size, "type": f.mime, "linked_from": f.linked_from });
+                            if let Some((w, h)) = f.dimensions {
+                                v["width"] = json!(w);
+                                v["height"] = json!(h);
+                            }
+                            writeln!(out, "{v}")?;
+                        } else {
+                            writeln!(out, "path:        {}", safe(&f.path))?;
+                            writeln!(out, "revision:    {}", f.revision)?;
+                            writeln!(out, "size:        {} bytes", f.size)?;
+                            writeln!(
+                                out,
+                                "type:        {}",
+                                f.mime.as_deref().unwrap_or("unknown")
+                            )?;
+                            if let Some(d) = dims {
+                                writeln!(out, "dimensions:  {d}")?;
+                            }
+                            let from: Vec<_> = f.linked_from.iter().map(|p| safe(p)).collect();
+                            writeln!(out, "linked from: {}", from.join(", "))?;
+                        }
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    other => other?,
+                };
                 if cli.format == Format::Json {
                     writeln!(out, "{}", as_json(&d))?;
                 } else {
@@ -876,6 +928,79 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                             .collect::<Vec<_>>()
                             .join(", ")
                     )?;
+                }
+            }
+        }
+        Cmd::Attach {
+            file,
+            path,
+            replace,
+            embed_in,
+            note_revision,
+            heading,
+        } => {
+            let meta = std::fs::metadata(&file)
+                .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            if meta.len() > vaultdb_engine::MAX_ATTACHMENT as u64 {
+                return Err(format!(
+                    "{}: {} bytes is over the limit of {} MB",
+                    file.display(),
+                    meta.len(),
+                    vaultdb_engine::MAX_ATTACHMENT >> 20
+                )
+                .into());
+            }
+            let bytes =
+                std::fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            if let Some(expected) = replace {
+                let r = ReplaceFileOut::from(vault.replace_file(&path, &bytes, &expected)?);
+                if let Some(w) = &r.warning {
+                    eprintln!("warning: {}", safe(w));
+                }
+                if cli.format == Format::Json {
+                    writeln!(out, "{}", serde_json::to_string(&r)?)?;
+                } else {
+                    writeln!(out, "replaced {} {}", safe(&r.path), r.revision)?;
+                    writeln!(
+                        out,
+                        "previous version kept at {}",
+                        safe(&r.previous_version)
+                    )?;
+                    if !r.linked_from.is_empty() {
+                        writeln!(
+                            out,
+                            "shown in: {}",
+                            r.linked_from
+                                .iter()
+                                .map(|p| safe(p))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )?;
+                    }
+                }
+            } else {
+                let embed = embed_in.map(|note| vaultdb_engine::Embed {
+                    note,
+                    expected: note_revision.unwrap_or_default(),
+                    heading,
+                });
+                let a = AttachOut::from(vault.attach(&path, &bytes, embed.as_ref())?);
+                if let Some(w) = &a.warning {
+                    eprintln!("warning: {}", safe(w));
+                }
+                if cli.format == Format::Json {
+                    writeln!(out, "{}", serde_json::to_string(&a)?)?;
+                } else {
+                    writeln!(out, "attached {} {}", safe(&a.path), a.revision)?;
+                    if let Some(e) = &a.embedded {
+                        writeln!(
+                            out,
+                            "embedded in {}:{} {}",
+                            safe(&e.note),
+                            e.line,
+                            e.revision
+                        )?;
+                    }
                 }
             }
         }

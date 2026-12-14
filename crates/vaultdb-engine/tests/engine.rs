@@ -671,3 +671,184 @@ fn folders_are_deleted_into_the_trash_only() {
     let d = v.delete_path("People", None, false).unwrap();
     assert_eq!(d.trash.as_deref(), Some(".trash/People 1"));
 }
+
+const PNG: &[u8] =
+    b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03\x08\x06\0\0\0\x1f\x15\xc4\x89";
+const PDF: &[u8] = b"%PDF-1.4\n%test\n";
+
+fn rev_of(v: &Vault, p: &str) -> String {
+    v.read(p).unwrap().revision
+}
+
+#[test]
+fn attachments_go_exactly_where_asked_and_embed_in_one_change() {
+    use vaultdb_engine::Embed;
+    let (t, mut v) = vault("attach");
+    // Exactly the path given; missing folders are made.
+    let a = v.attach("Media/2026/a/pic.png", PNG, None).unwrap();
+    assert_eq!(a.path, "Media/2026/a/pic.png");
+    assert_eq!(a.mime.as_deref(), Some("image/png"));
+    assert_eq!(
+        std::fs::read(t.0.join("Media/2026/a/pic.png")).unwrap(),
+        PNG
+    );
+    // Never over anything, never renamed.
+    let e = v.attach("Media/2026/a/pic.png", PNG, None).unwrap_err();
+    assert!(matches!(e, Error::AlreadyExists(_)), "{e}");
+    // Refused: wrong type, a note, no extension, hidden or reserved places.
+    for (p, bytes, want) in [
+        ("x/pic.pdf", PNG, "name it .png"),
+        ("x/doc.pdf", &b"plain"[..], "not a .pdf file"),
+        ("x/note.md", PDF, "create_note"),
+        ("x/noext", PDF, "no extension"),
+        (".obsidian/pic.png", PNG, ""),
+        (".vaultdb/pic.png", PNG, ""),
+        ("../out.png", PNG, ""),
+    ] {
+        let e = v.attach(p, bytes, None).unwrap_err().to_string();
+        assert!(e.contains(want), "{p}: {e}");
+        assert!(!t.0.join(p).exists(), "{p}");
+    }
+
+    // With an embed: the shortest name that reaches it alone, at the end of
+    // the section asked for, in the same change.
+    let home = rev_of(&v, "Home.md");
+    let a = v
+        .attach(
+            "Media/2026/b/pic.png",
+            PNG,
+            Some(&Embed {
+                note: "Home.md".into(),
+                expected: home.clone(),
+                heading: Some("Home".into()),
+            }),
+        )
+        .unwrap();
+    let (note, nrev, line) = a.embedded.unwrap();
+    assert_eq!(
+        (note.as_str(), nrev.clone()),
+        ("Home.md", rev_of(&v, "Home.md"))
+    );
+    let text = std::fs::read_to_string(t.0.join("Home.md")).unwrap();
+    assert_eq!(text.lines().nth(line - 1), Some("![[b/pic.png]]"), "{text}");
+    assert!(text.find("![[b/pic.png]]").unwrap() < text.find("## Today").unwrap());
+    let r = v
+        .query(
+            "SELECT resolved FROM links WHERE path = 'Home.md' AND target = 'b/pic.png'",
+            10,
+        )
+        .unwrap();
+    assert_eq!(r.rows, vec![vec![json!("Media/2026/b/pic.png")]]);
+
+    let p = v
+        .attach(
+            "Docs/only.pdf",
+            PDF,
+            Some(&Embed {
+                note: "Home.md".into(),
+                expected: nrev.clone(),
+                heading: None,
+            }),
+        )
+        .unwrap();
+    let text = std::fs::read_to_string(t.0.join("Home.md")).unwrap();
+    assert!(text.trim_end().ends_with("![[only.pdf]]"), "{text}");
+    let nrev = p.embedded.unwrap().1;
+
+    // A stale note revision changes nothing: no file either.
+    let e = v
+        .attach(
+            "Docs/late.pdf",
+            PDF,
+            Some(&Embed {
+                note: "Home.md".into(),
+                expected: home,
+                heading: None,
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict { .. }), "{e}");
+    assert!(!t.0.join("Docs/late.pdf").exists());
+    assert_eq!(rev_of(&v, "Home.md"), nrev);
+
+    // A missing heading changes nothing either.
+    let e = v
+        .attach(
+            "Docs/late.pdf",
+            PDF,
+            Some(&Embed {
+                note: "Home.md".into(),
+                expected: nrev,
+                heading: Some("Nope".into()),
+            }),
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("Nope"), "{e}");
+    assert!(!t.0.join("Docs/late.pdf").exists());
+}
+
+#[test]
+fn attachments_are_replaced_at_a_known_revision_keeping_the_old_one() {
+    let (t, mut v) = vault("replace-file");
+    let png2: Vec<u8> = [PNG, b"more"].concat();
+    let home = rev_of(&v, "Home.md");
+    let a = v
+        .attach(
+            "img/pic.png",
+            PNG,
+            Some(&vaultdb_engine::Embed {
+                note: "Home.md".into(),
+                expected: home,
+                heading: None,
+            }),
+        )
+        .unwrap();
+
+    let info = v.file_info("img/pic.png").unwrap();
+    assert_eq!(info.revision, a.revision);
+    assert_eq!(info.dimensions, Some((2, 3)));
+    assert_eq!(info.linked_from, vec!["Home.md"]);
+
+    // Wrong revision, other type, a note, same bytes: refused, nothing changed.
+    let e = v
+        .replace_file("img/pic.png", &png2, "blake3:x")
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict { .. }), "{e}");
+    let e = v.replace_file("img/pic.png", PDF, &a.revision).unwrap_err();
+    assert!(e.to_string().contains("name it .pdf"), "{e}");
+    let e = v.replace_file("img/pic.png", PNG, &a.revision).unwrap_err();
+    assert!(e.to_string().contains("already has exactly"), "{e}");
+    let e = v.replace_file("Home.md", PDF, "blake3:x").unwrap_err();
+    assert!(e.to_string().contains("note"), "{e}");
+    assert!(!t.0.join(".trash").exists());
+
+    let r = v.replace_file("img/pic.png", &png2, &a.revision).unwrap();
+    assert_eq!(std::fs::read(t.0.join("img/pic.png")).unwrap(), png2);
+    assert_eq!(r.previous_kept, ".trash/img/pic.png");
+    assert_eq!(std::fs::read(t.0.join(".trash/img/pic.png")).unwrap(), PNG);
+    assert_eq!(r.linked_from, vec!["Home.md"]);
+    assert_eq!(r.revision, rev_of_file(&t.0.join("img/pic.png")));
+    // A second replace keeps both earlier versions.
+    let r2 = v.replace_file("img/pic.png", PNG, &r.revision).unwrap();
+    assert_eq!(r2.previous_kept, ".trash/img/pic 1.png");
+
+    // Moving and deleting attachments: links follow, deletes go to the trash.
+    let m = v
+        .move_path("img/pic.png", "Media/photo.png", None, &Default::default())
+        .unwrap();
+    assert_eq!(m.updated.len(), 1);
+    assert!(
+        std::fs::read_to_string(t.0.join("Home.md"))
+            .unwrap()
+            .contains("![[photo.png]]")
+    );
+    let d = v
+        .delete_path("Media/photo.png", Some(&r2.revision), false)
+        .unwrap();
+    assert_eq!(d.trash.as_deref(), Some(".trash/Media/photo.png"));
+    assert_eq!(d.linked_from, vec!["Home.md"]);
+}
+
+fn rev_of_file(p: &Path) -> String {
+    vaultdb_write::fsx::read_rev(p).unwrap().unwrap().1
+}

@@ -119,6 +119,7 @@ fn mcp_over_stdio() {
     assert_eq!(
         names,
         [
+            "attach_file",
             "create_note",
             "delete_note",
             "edit_body",
@@ -127,6 +128,7 @@ fn mcp_over_stdio() {
             "query",
             "read_note",
             "read_notes",
+            "replace_file",
             "replace_note",
             "search",
             "update_properties",
@@ -578,6 +580,59 @@ fn http_api_mcp_and_watcher() {
         "{e}"
     );
     assert_eq!(api("nope", json!({})).0, 404);
+
+    // A 15 MB attachment fits through HTTP as base64; over 16 MB is refused.
+    {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let mut big = b"%PDF-1.4\n".to_vec();
+        big.resize(15 << 20, b' ');
+        let (_, home) = api("read_note", json!({"path": "Home.md"}));
+        let (s, a) = api(
+            "attach_file",
+            json!({"path": "Files/big.pdf", "content_base64": b64(&big),
+                   "embed_in": "Home.md", "note_revision": home["revision"]}),
+        );
+        assert_eq!(s, 200, "{a}");
+        assert_eq!(
+            std::fs::metadata(vault.join("Files/big.pdf"))
+                .unwrap()
+                .len(),
+            15 << 20
+        );
+        assert_eq!(a["embedded"]["note"], "Home.md");
+        let (s, f) = api("read_note", json!({"path": "Files/big.pdf"}));
+        assert_eq!(
+            (s, &f["file"]["type"]),
+            (200, &json!("application/pdf")),
+            "{f}"
+        );
+        assert_eq!(f["file"]["linked_from"], json!(["Home.md"]));
+        assert_eq!(f["revision"], a["revision"]);
+        assert!(f.get("content").is_none());
+        big.resize(17 << 20, b' ');
+        let (s, e) = api(
+            "attach_file",
+            json!({"path": "Files/huge.pdf", "content_base64": b64(&big)}),
+        );
+        assert_eq!(s, 400, "{e}");
+        assert!(
+            e["error"]["message"].as_str().unwrap().contains("16 MB"),
+            "{e}"
+        );
+        let (s, e) = api(
+            "attach_file",
+            json!({"path": "Files/bad.png", "content_base64": "not base64!"}),
+        );
+        assert_eq!(s, 400, "{e}");
+        let (s, r) = api(
+            "replace_file",
+            json!({"path": "Files/big.pdf", "content_base64": b64(b"%PDF-1.7\nnew"),
+                   "expected_revision": a["revision"]}),
+        );
+        assert_eq!(s, 200, "{r}");
+        assert_eq!(r["previous_version"], ".trash/Files/big.pdf");
+    }
 
     // An external edit shows up without anyone running `vaultdb index` (36.5).
     std::fs::write(

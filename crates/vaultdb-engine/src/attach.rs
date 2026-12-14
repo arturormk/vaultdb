@@ -1,0 +1,344 @@
+//! Attachments: binary files (images, PDFs, ...) the caller places at an
+//! exact path (D21). They are created without ever replacing a file,
+//! optionally embedded in a note in the same transaction, and replaced only
+//! at a known revision, the old version going to the trash.
+
+use serde_json::Value as Json;
+use vaultdb_core::Resolver;
+use vaultdb_core::body::{BodyEdit, Target};
+use vaultdb_write::txn::Op as TxnOp;
+
+use crate::{Error, Result, Vault, io_err};
+
+/// The largest attachment VaultDB writes, in bytes.
+pub const MAX_ATTACHMENT: usize = 16 << 20;
+
+/// Where to embed a new attachment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embed {
+    /// The note that gets `![[…]]`.
+    pub note: String,
+    /// The note's revision (required: the note is changed).
+    pub expected: String,
+    /// Append under this heading; the end of the note if `None`.
+    pub heading: Option<String>,
+}
+
+/// What [`Vault::attach`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attached {
+    pub path: String,
+    pub revision: String,
+    pub size: u64,
+    /// MIME type read from the bytes, if known.
+    pub mime: Option<String>,
+    /// The note that now embeds it: path, new revision, the line written.
+    pub embedded: Option<(String, String, usize)>,
+    pub index_warning: Option<String>,
+}
+
+/// What [`Vault::replace_file`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replaced {
+    pub path: String,
+    pub revision: String,
+    pub previous: String,
+    pub size: u64,
+    pub mime: Option<String>,
+    /// Where the replaced version was kept.
+    pub previous_kept: String,
+    /// Notes that link to or embed the file: they now show the new version.
+    pub linked_from: Vec<String>,
+    pub index_warning: Option<String>,
+}
+
+/// A file's details without its content (for files that are not text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileInfo {
+    pub path: String,
+    pub revision: String,
+    pub size: u64,
+    pub mime: Option<String>,
+    /// Width and height, for images.
+    pub dimensions: Option<(usize, usize)>,
+    pub linked_from: Vec<String>,
+}
+
+fn ext_of(p: &str) -> String {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Spellings of the same extension.
+fn canonical(ext: &str) -> &str {
+    match ext {
+        "jpeg" | "jpe" => "jpg",
+        "tiff" => "tif",
+        "htm" => "html",
+        "mpeg" => "mpg",
+        e => e,
+    }
+}
+
+/// Check that the bytes are what the extension says, as far as their
+/// content can tell. Returns the MIME type found.
+pub fn check_type(path: &str, bytes: &[u8]) -> std::result::Result<Option<String>, String> {
+    let ext = ext_of(path);
+    if ext.is_empty() {
+        return Err(format!(
+            "{path:?} has no extension: give the file name with its type, like \"photo.png\""
+        ));
+    }
+    let found = infer::get(bytes);
+    match found {
+        Some(t) if t.matcher_type() == infer::MatcherType::Text => {
+            Ok(Some(t.mime_type().to_string()))
+        }
+        Some(t) => {
+            if canonical(t.extension()) == canonical(&ext) {
+                Ok(Some(t.mime_type().to_string()))
+            } else {
+                Err(format!(
+                    "the content is a {} file ({}), but {path:?} says .{ext}: name it .{} \
+                     or check that this is the right file",
+                    t.extension().to_uppercase(),
+                    t.mime_type(),
+                    t.extension()
+                ))
+            }
+        }
+        None if infer::is_supported(canonical(&ext)) => Err(format!(
+            "the content is not a .{ext} file (its first bytes do not match): check that \
+             this is the right file and that it was encoded completely"
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Whether a file is binary content even if its bytes happen to be UTF-8:
+/// the content says so (a PDF, an image, ...). Notes are always text.
+pub(crate) fn known_binary(rel: &str, bytes: &[u8]) -> bool {
+    ext_of(rel) != "md"
+        && infer::get(bytes).is_some_and(|t| t.matcher_type() != infer::MatcherType::Text)
+}
+
+impl Vault {
+    fn attachment_path(&self, rel: &str) -> Result<std::path::PathBuf> {
+        let full = self.resolve(rel, false)?;
+        if ext_of(rel) == "md" {
+            return Err(Error::Refused(format!(
+                "{rel:?} is a note: use create_note (or replace_note) for Markdown"
+            )));
+        }
+        Ok(full)
+    }
+
+    fn check_bytes(&self, rel: &str, bytes: &[u8]) -> Result<Option<String>> {
+        if bytes.len() > MAX_ATTACHMENT {
+            return Err(Error::Refused(format!(
+                "{rel:?}: {} bytes is over the limit of {} MB",
+                bytes.len(),
+                MAX_ATTACHMENT >> 20
+            )));
+        }
+        if bytes.is_empty() {
+            return Err(Error::Refused(format!("{rel:?}: the file is empty")));
+        }
+        check_type(rel, bytes).map_err(Error::Refused)
+    }
+
+    /// Notes (other than `rel`) with a link that reaches `rel`.
+    fn linked_from(&self, rel: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .index
+            .query(
+                "SELECT DISTINCT path, resolved FROM links WHERE status = 'resolved'",
+                usize::MAX,
+            )
+            .map(|r| r.rows)
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r[1].as_str() == Some(rel))
+            .filter_map(|r| r[0].as_str().filter(|p| *p != rel).map(String::from))
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Create a binary file at exactly `rel` (never replacing anything), and
+    /// optionally embed it in a note, in one transaction.
+    pub fn attach(&mut self, rel: &str, bytes: &[u8], embed: Option<&Embed>) -> Result<Attached> {
+        let full = self.attachment_path(rel)?;
+        let mime = self.check_bytes(rel, bytes)?;
+        let note_full = match embed {
+            Some(e) => Some(self.resolve(&e.note, true)?),
+            None => None,
+        };
+        let lock = self.lock()?;
+        if std::fs::symlink_metadata(&full).is_ok() {
+            return Err(Error::AlreadyExists(rel.to_string()));
+        }
+        let mut ops = vec![TxnOp::Create {
+            path: rel.to_string(),
+            bytes: bytes.to_vec(),
+        }];
+        let mut embedded = None;
+        if let (Some(e), Some(note_full)) = (embed, note_full) {
+            let (nb, current) = vaultdb_write::fsx::read_rev(&note_full)
+                .map_err(io_err(&e.note))?
+                .ok_or_else(|| Error::NotFound(e.note.clone()))?;
+            if current != e.expected {
+                return Err(Error::Conflict {
+                    path: e.note.clone(),
+                    expected: e.expected.clone(),
+                    current: Some(current),
+                    proposal: None,
+                });
+            }
+            let text = String::from_utf8(nb).map_err(|_| Error::NotText(e.note.clone()))?;
+            // The embed names the file as briefly as reaches it alone, with
+            // the new file counted.
+            self.index.sync(false)?;
+            let mut paths: Vec<String> = self
+                .index
+                .query("SELECT path FROM files", usize::MAX)?
+                .rows
+                .iter()
+                .filter_map(|r| r.first().and_then(Json::as_str).map(String::from))
+                .collect();
+            paths.push(rel.to_string());
+            let resolver = Resolver::new(paths.iter().map(String::as_str));
+            let target = vaultdb_core::relink::shortest_target(rel, &e.note, &resolver);
+            let edit = BodyEdit::Append {
+                target: e.heading.clone().map(|h| Target {
+                    heading: Some(h),
+                    line: None,
+                }),
+                text: format!("![[{target}]]"),
+            };
+            let applied = vaultdb_core::body::apply(&text, &[edit]).map_err(|err| Error::Edit {
+                path: e.note.clone(),
+                reason: err.to_string(),
+            })?;
+            let new_rev = vaultdb_core::revision(applied.content.as_bytes());
+            embedded = Some((e.note.clone(), new_rev, applied.ranges[0].line_start));
+            ops.push(TxnOp::Write {
+                path: e.note.clone(),
+                expected: current,
+                bytes: applied.content.into_bytes(),
+            });
+        }
+        self.commit(&lock, &ops)?;
+        drop(lock);
+        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        Ok(Attached {
+            path: rel.to_string(),
+            revision: vaultdb_core::revision(bytes),
+            size: bytes.len() as u64,
+            mime,
+            embedded,
+            index_warning,
+        })
+    }
+
+    /// Replace a binary file at revision `expected` with new bytes of the
+    /// same type. The old version is kept in `.trash/`, in the same
+    /// transaction.
+    pub fn replace_file(&mut self, rel: &str, bytes: &[u8], expected: &str) -> Result<Replaced> {
+        let full = self.attachment_path(rel)?;
+        let mime = self.check_bytes(rel, bytes)?;
+        let lock = self.lock()?;
+        let (old, current) = vaultdb_write::fsx::read_rev(&full)
+            .map_err(io_err(rel))?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        if current != expected {
+            return Err(Error::Conflict {
+                path: rel.into(),
+                expected: expected.into(),
+                current: Some(current),
+                proposal: None,
+            });
+        }
+        let new_rev = vaultdb_core::revision(bytes);
+        if new_rev == current {
+            return Err(Error::Refused(format!(
+                "{rel:?} already has exactly this content; nothing to replace"
+            )));
+        }
+        let kept = self.trash_path(rel, false)?;
+        let ops = [
+            TxnOp::Create {
+                path: kept.clone(),
+                bytes: old,
+            },
+            TxnOp::Write {
+                path: rel.to_string(),
+                expected: current.clone(),
+                bytes: bytes.to_vec(),
+            },
+        ];
+        self.commit(&lock, &ops)?;
+        drop(lock);
+        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        Ok(Replaced {
+            path: rel.to_string(),
+            revision: new_rev,
+            previous: current,
+            size: bytes.len() as u64,
+            mime,
+            previous_kept: kept,
+            linked_from: self.linked_from(rel),
+            index_warning,
+        })
+    }
+
+    /// A file's details, read from disk (for any file; used for files that
+    /// are not text).
+    pub fn file_info(&self, rel: &str) -> Result<FileInfo> {
+        let full = self.resolve(rel, false)?;
+        let (bytes, revision) = vaultdb_write::fsx::read_rev(&full)
+            .map_err(io_err(rel))?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        let mime = infer::get(&bytes).map(|t| t.mime_type().to_string());
+        let dimensions = imagesize::blob_size(&bytes)
+            .ok()
+            .map(|s| (s.width, s.height));
+        Ok(FileInfo {
+            path: rel.to_string(),
+            revision,
+            size: bytes.len() as u64,
+            mime,
+            dimensions,
+            linked_from: self.linked_from(rel),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_type;
+
+    const PNG: &[u8] =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+
+    #[test]
+    fn types_are_checked_against_the_bytes() {
+        assert_eq!(
+            check_type("a.png", PNG).unwrap().as_deref(),
+            Some("image/png")
+        );
+        assert!(check_type("a.PNG", PNG).is_ok());
+        let e = check_type("a.pdf", PNG).unwrap_err();
+        assert!(e.contains("PNG") && e.contains("name it .png"), "{e}");
+        let e = check_type("a.pdf", b"not a pdf at all").unwrap_err();
+        assert!(e.contains("not a .pdf file"), "{e}");
+        assert!(check_type("a.jpeg", b"\xff\xd8\xff\xe0\0\x10JFIF\0").is_ok());
+        // Formats the bytes cannot tell apart are let through.
+        assert!(check_type("data.csv", b"a,b\n1,2\n").is_ok());
+        assert!(check_type("d.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_ok());
+        assert!(check_type("noext", PNG).is_err());
+    }
+}

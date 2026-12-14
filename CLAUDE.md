@@ -68,14 +68,15 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   transactions with crash recovery (`src/txn.rs`, spike 4).
 - `crates/vaultdb-engine/`: the one API over index and writes that every
   interface uses (C19, D8); path checks for writes live here; moves and
-  deletes in `src/relocate.rs`.
+  deletes in `src/relocate.rs`; attachments (exact paths, type checks,
+  embed, replace) in `src/attach.rs`.
 - `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
   JSON API (`POST /api/<operation>`), both over `src/ops.rs`; the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
   `grep`, `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
-  `edit`, `task`, `mv`, `rm`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
+  `edit`, `task`, `mv`, `rm`, `attach`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).

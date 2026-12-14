@@ -190,6 +190,22 @@ fn wiki_target(link: &Link, old: &str, want: &str, source_after: &str, after: &R
     base.to_string()
 }
 
+/// The shortest wikilink target that reaches `path` alone from `source`
+/// (`.md` left out for notes): what a new link or embed to it should say.
+pub fn shortest_target(path: &str, source: &str, resolver: &Resolver) -> String {
+    let probe = Link {
+        line: 0,
+        kind: LinkKind::Wikilink,
+        embed: false,
+        target: String::new(),
+        subpath: None,
+        display: None,
+        external: false,
+        span: 0..0,
+    };
+    wiki_target(&probe, "", path, source, resolver)
+}
+
 /// `want` relative to the folder of `source_after`; or, for a link written
 /// as a bare file name, the new file name if it still finds the file alone.
 fn md_target(link: &Link, want: &str, source_after: &str, after: &Resolver) -> String {

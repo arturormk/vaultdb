@@ -822,7 +822,11 @@ fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
             }
             _ => unresolved.push(format!("{}: unknown change {:?}", e.path, e.kind)),
         }
-        fsx::fsync_dir(fsx::parent(&abs))?;
+        // A file created in folders the crash came before has no folder.
+        let parent = fsx::parent(&abs);
+        if parent.is_dir() {
+            fsx::fsync_dir(parent)?;
+        }
     }
     // Folders the transaction made, deepest first, if they are empty again.
     for d in plan.dirs.iter().rev() {
@@ -1085,6 +1089,75 @@ mod tests {
             std::fs::remove_dir_all(&v).unwrap();
         }
         std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    /// The shapes attachments use: a file created in new folders with a
+    /// note written (attach and embed), and a file written with its old
+    /// version created in `.trash/` (replace).
+    #[test]
+    fn attach_and_replace_shaped_changes_recover_from_a_crash_anywhere() {
+        let old: &[(&str, &str)] = &[("n.md", "note\n"), ("img/x.png", "x old")];
+        let r = |s: &str| revision(s.as_bytes());
+        let plans = || {
+            vec![
+                vec![
+                    Op::Create {
+                        path: "Att/2026/new.png".into(),
+                        bytes: b"png bytes".to_vec(),
+                    },
+                    Op::Write {
+                        path: "n.md".into(),
+                        expected: r("note\n"),
+                        bytes: b"note\n![[new.png]]\n".to_vec(),
+                    },
+                ],
+                vec![
+                    Op::Create {
+                        path: ".trash/img/x.png".into(),
+                        bytes: b"x old".to_vec(),
+                    },
+                    Op::Write {
+                        path: "img/x.png".into(),
+                        expected: r("x old"),
+                        bytes: b"x new".to_vec(),
+                    },
+                ],
+            ]
+        };
+        for (k, plan) in plans().into_iter().enumerate() {
+            let (v, ops) = vault(&format!("att{k}-steps"));
+            put(&v, old);
+            let before = files(&v);
+            let mut steps = Vec::new();
+            commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
+                steps.push(s.to_string());
+                false
+            })
+            .unwrap();
+            let after = files(&v);
+            let committed = steps.iter().position(|s| s == "committed").unwrap();
+            std::fs::remove_dir_all(&v).unwrap();
+            for (n, step) in steps.iter().enumerate() {
+                if step == "done" {
+                    continue;
+                }
+                let (v, ops) = vault(&format!("att{k}-crash-{n}"));
+                put(&v, old);
+                let mut i = 0;
+                let e = commit_with(&v, &ops, &lock(&ops), &plan, &mut |_| {
+                    i += 1;
+                    i == n + 1
+                });
+                assert_eq!(e.unwrap_err().to_string(), CRASH);
+                let rec = recover(&v, &ops, &lock(&ops))
+                    .unwrap_or_else(|e| panic!("plan {k}, crash after {step}: {e}"));
+                assert!(rec.unresolved.is_empty(), "{step}: {rec:?}");
+                let want = if n < committed { &before } else { &after };
+                assert_eq!(&files(&v), want, "plan {k}, crash after {step}");
+                assert_eq!(journals(&ops), 0);
+                std::fs::remove_dir_all(&v).unwrap();
+            }
+        }
     }
 
     fn put(v: &Path, files: &[(&str, &str)]) {

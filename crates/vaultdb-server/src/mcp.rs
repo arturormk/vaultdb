@@ -26,7 +26,8 @@ vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Proje
 file changes), edit_body (set_task to tick a task by its text, append to add lines under a \
 heading, replace_section, and replace_text only as a last resort; the rest of the note is \
 kept), create_note, move_note to move or rename a note or folder (every link is updated; never \
-copy and delete instead), delete_note (to the vault's trash), and replace_note only to \
+copy and delete instead), delete_note (to the vault's trash), attach_file to add an image, PDF or other file at an exact path (optionally \
+embedding it in a note), replace_file to give one a new version, and replace_note only to \
 rewrite a whole note. Every change to an existing note needs the \
 revision from read_note; a conflict means the note changed since: read it again before \
 retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
@@ -192,7 +193,9 @@ impl VaultMcp {
                        revision to change the note. With part \"body\", returns only the \
                        text after the frontmatter (as `body`) instead of `content`: never \
                        strip the frontmatter yourself, since a note's text can contain `---` \
-                       lines too. Read the whole note before replace_note.",
+                       lines too. Read the whole note before replace_note. For a file that \
+                       is not text (an image, a PDF), returns its details instead: size, \
+                       type, image size, the notes that embed it, and its revision.",
         annotations(read_only_hint = true)
     )]
     async fn read_note(
@@ -357,6 +360,56 @@ impl VaultMcp {
     ) -> Result<Json<ops::DeleteOut>, String> {
         self.note("delete_note", &ctx, &format!("{:?}", a.path));
         self.run("delete_note", a, ops::delete_note).await
+    }
+
+    #[tool(
+        description = "Add a binary file (image, PDF, audio, ...) to the vault at exactly the \
+                       path given, name and extension included; it never replaces an \
+                       existing file. Send the bytes base64-encoded in content_base64 (at \
+                       most 16 MB); never put base64 into a note. The content must match \
+                       the extension. With embed_in (a note) and note_revision, the same \
+                       change also adds ![[file]] to that note, at the end or under \
+                       heading. Returns the file's revision.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn attach_file(
+        &self,
+        Parameters(a): Parameters<ops::AttachArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::AttachOut>, String> {
+        self.note(
+            "attach_file",
+            &ctx,
+            &format!("{:?} ({} base64 chars)", a.path, a.content_base64.len()),
+        );
+        self.run("attach_file", a, ops::attach_file).await
+    }
+
+    #[tool(
+        description = "Give an attachment (image, PDF, ...) a new version: same path, same \
+                       type, new bytes (base64, at most 16 MB). Needs its revision (from \
+                       read_note or attach_file); if it changed since, nothing is written. \
+                       The old version is kept in the vault's .trash folder. Links and \
+                       embeds stay as they are; the result lists the notes that show it. \
+                       To change its name or folder, use move_note; to remove it, \
+                       delete_note.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn replace_file(
+        &self,
+        Parameters(a): Parameters<ops::ReplaceFileArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::ReplaceFileOut>, String> {
+        self.note("replace_file", &ctx, &format!("{:?}", a.path));
+        self.run("replace_file", a, ops::replace_file).await
     }
 }
 

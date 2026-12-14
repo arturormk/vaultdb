@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use vaultdb_engine::{
-    BodyEdit, Deleted, Error, GrepOptions, Match, MoveOptions, Moved, Op, Target, Vault, Written,
-    yaml_value,
+    Attached, BodyEdit, Deleted, Embed, Error, GrepOptions, Match, MoveOptions, Moved, Op,
+    Replaced, Target, Vault, Written, yaml_value,
 };
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
@@ -319,6 +319,25 @@ pub struct NoteOut {
     /// Line of the file where the body starts (1 when there is no frontmatter),
     /// so line numbers from search map onto the body.
     pub body_line: i64,
+    /// For a file that is not text (an image, a PDF): its details instead of
+    /// its content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileOut>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FileOut {
+    pub size: i64,
+    /// MIME type read from the content, when known.
+    #[serde(rename = "type")]
+    pub mime: Option<String>,
+    /// Pixels, for images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// Notes that embed or link to it.
+    pub linked_from: Vec<String>,
 }
 
 /// Most notes one read_notes call returns.
@@ -387,7 +406,28 @@ pub fn read_notes(v: &mut Vault, a: ReadNotesArgs) -> Res<NotesOut> {
 }
 
 pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
-    let d = v.read(&a.path)?;
+    let d = match v.read(&a.path) {
+        Err(Error::NotText(_)) => {
+            let f = v.file_info(&a.path)?;
+            return Ok(NoteOut {
+                path: f.path,
+                revision: f.revision,
+                frontmatter: "none".into(),
+                properties: Json::Object(Map::new()),
+                content: None,
+                body: None,
+                body_line: 0,
+                file: Some(FileOut {
+                    size: f.size as i64,
+                    mime: f.mime,
+                    width: f.dimensions.map(|d| d.0 as i64),
+                    height: f.dimensions.map(|d| d.1 as i64),
+                    linked_from: f.linked_from,
+                }),
+            });
+        }
+        other => other?,
+    };
     let body = (a.part == Some(Part::Body)).then(|| d.body().to_string());
     Ok(NoteOut {
         path: d.path,
@@ -397,6 +437,7 @@ pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
         body,
         content: (a.part != Some(Part::Body)).then_some(d.content),
         properties: d.props,
+        file: None,
     })
 }
 
@@ -910,6 +951,157 @@ impl From<Deleted> for DeleteOut {
     }
 }
 
+// ---------------------------------------------------------------- attachments
+
+/// Decode base64 leniently: standard or URL-safe alphabet, padding optional,
+/// whitespace and a `data:...;base64,` prefix ignored.
+pub fn decode_base64(text: &str) -> Res<Vec<u8>> {
+    use base64::Engine;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    let text = match text.find(";base64,") {
+        Some(i) if text.starts_with("data:") => &text[i + 8..],
+        _ => text,
+    };
+    let clean: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.len() > vaultdb_engine::MAX_ATTACHMENT / 3 * 4 + 8 {
+        return Err(bad(format!(
+            "the file is over the limit of {} MB",
+            vaultdb_engine::MAX_ATTACHMENT >> 20
+        )));
+    }
+    let cfg = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    GeneralPurpose::new(&base64::alphabet::STANDARD, cfg)
+        .decode(&clean)
+        .or_else(|_| GeneralPurpose::new(&base64::alphabet::URL_SAFE, cfg).decode(&clean))
+        .map_err(|e| bad(format!("content_base64 is not valid base64: {e}")))
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AttachArgs {
+    /// Exactly where to store the file, with its name and extension, e.g.
+    /// "Attachments/Projects/diagram.png". Nothing there may exist yet;
+    /// folders are created as needed.
+    pub path: String,
+    /// The file's bytes, base64-encoded (at most 16 MB of file).
+    pub content_base64: String,
+    /// A note to embed the file in (`![[…]]`), in the same change.
+    pub embed_in: Option<String>,
+    /// The note's revision from read_note (required with embed_in).
+    pub note_revision: Option<String>,
+    /// Put the embed at the end of this section of the note (default: the
+    /// end of the note).
+    pub heading: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EmbeddedOut {
+    pub note: String,
+    /// The note's revision now.
+    pub revision: String,
+    /// The line holding the embed.
+    pub line: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AttachOut {
+    pub path: String,
+    /// The file's revision: pass it to replace_file.
+    pub revision: String,
+    pub size: i64,
+    #[serde(rename = "type")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<EmbeddedOut>,
+    pub warning: Option<String>,
+}
+
+pub fn attach_file(v: &mut Vault, a: AttachArgs) -> Res<AttachOut> {
+    let bytes = decode_base64(&a.content_base64)?;
+    let embed = match (&a.embed_in, &a.note_revision) {
+        (Some(note), Some(rev)) => Some(Embed {
+            note: note.clone(),
+            expected: rev.clone(),
+            heading: a.heading.clone(),
+        }),
+        (Some(_), None) => {
+            return Err(bad(
+                "embed_in needs note_revision: read the note first (read_note) and pass its revision",
+            ));
+        }
+        (None, _) if a.heading.is_some() => return Err(bad("heading needs embed_in")),
+        (None, _) => None,
+    };
+    Ok(v.attach(&a.path, &bytes, embed.as_ref())?.into())
+}
+
+impl From<Attached> for AttachOut {
+    fn from(x: Attached) -> Self {
+        AttachOut {
+            path: x.path,
+            revision: x.revision,
+            size: x.size as i64,
+            mime: x.mime,
+            embedded: x.embedded.map(|(note, revision, line)| EmbeddedOut {
+                note,
+                revision,
+                line: line as i64,
+            }),
+            warning: x
+                .index_warning
+                .map(|e| format!("written, but the index was not refreshed: {e}")),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReplaceFileArgs {
+    /// Vault-relative path of the attachment to replace.
+    pub path: String,
+    /// The new bytes, base64-encoded (at most 16 MB), of the same type.
+    pub content_base64: String,
+    /// The file's revision (from read_note, attach_file or query). Nothing is
+    /// written if it changed since.
+    pub expected_revision: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReplaceFileOut {
+    pub path: String,
+    pub revision: String,
+    pub previous_revision: String,
+    pub size: i64,
+    #[serde(rename = "type")]
+    pub mime: Option<String>,
+    /// Where the replaced version is kept (in the vault's .trash folder).
+    pub previous_version: String,
+    /// Notes that embed or link to the file: they show the new version now.
+    pub linked_from: Vec<String>,
+    pub warning: Option<String>,
+}
+
+pub fn replace_file(v: &mut Vault, a: ReplaceFileArgs) -> Res<ReplaceFileOut> {
+    let bytes = decode_base64(&a.content_base64)?;
+    Ok(v.replace_file(&a.path, &bytes, &a.expected_revision)?
+        .into())
+}
+
+impl From<Replaced> for ReplaceFileOut {
+    fn from(x: Replaced) -> Self {
+        ReplaceFileOut {
+            path: x.path,
+            revision: x.revision,
+            previous_revision: x.previous,
+            size: x.size as i64,
+            mime: x.mime,
+            previous_version: x.previous_kept,
+            linked_from: x.linked_from,
+            warning: x
+                .index_warning
+                .map(|e| format!("written, but the index was not refreshed: {e}")),
+        }
+    }
+}
+
 /// The JSON API: run an operation by name on JSON arguments.
 pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
     fn run<A: for<'de> Deserialize<'de>, T: Serialize>(
@@ -937,6 +1129,8 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "replace_note" => run(v, args, replace_note),
         "move_note" => run(v, args, move_note),
         "delete_note" => run(v, args, delete_note),
+        "attach_file" => run(v, args, attach_file),
+        "replace_file" => run(v, args, replace_file),
         _ => Err(Failure {
             kind: Kind::NotFound,
             message: format!("no such operation: {op:?}"),
@@ -958,4 +1152,6 @@ pub const OPERATIONS: &[&str] = &[
     "replace_note",
     "move_note",
     "delete_note",
+    "attach_file",
+    "replace_file",
 ];

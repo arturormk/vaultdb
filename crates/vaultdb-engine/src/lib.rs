@@ -8,6 +8,7 @@
 //! - a write returns only after the index reflects it (read-your-writes), and a
 //!   write that did not happen is never reported as done (C14).
 
+mod attach;
 mod grep;
 mod relocate;
 
@@ -15,6 +16,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+pub use attach::{Attached, Embed, FileInfo, MAX_ATTACHMENT, Replaced, check_type};
 pub use grep::{GrepHit, GrepOptions, GrepResult};
 pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
 use serde_json::Value as Json;
@@ -42,7 +44,9 @@ pub enum Error {
     NotFound(String),
     #[error("already exists: {0:?}")]
     AlreadyExists(String),
-    #[error("{0:?} is not UTF-8 text")]
+    #[error(
+        "{0:?} is not a text file (an image, PDF or other binary): replace it with replace_file, move it with move_note, delete it with delete_note"
+    )]
     NotText(String),
     #[error("grep: {0}")]
     BadPattern(String),
@@ -308,6 +312,9 @@ impl Vault {
         let (bytes, revision) = vaultdb_write::fsx::read_rev(&full)
             .map_err(io_err(rel))?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        if attach::known_binary(rel, &bytes) {
+            return Err(Error::NotText(rel.to_string()));
+        }
         let content = String::from_utf8(bytes).map_err(|_| Error::NotText(rel.to_string()))?;
         let note = vaultdb_core::parse_note(&content);
         Ok(Document {
@@ -377,6 +384,9 @@ impl Vault {
                 current: Some(current),
                 proposal: None,
             });
+        }
+        if attach::known_binary(rel, &bytes) {
+            return Err(Error::NotText(rel.to_string()));
         }
         let text = String::from_utf8(bytes).map_err(|_| Error::NotText(rel.to_string()))?;
         let (new, extra) = f(&text).map_err(|reason| Error::Edit {

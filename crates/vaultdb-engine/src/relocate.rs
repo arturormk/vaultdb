@@ -411,7 +411,7 @@ impl Vault {
     }
 
     /// A free path for `rel` under `.trash/`: `Name.md`, `Name 1.md`, …
-    fn trash_path(&self, rel: &str, is_dir: bool) -> Result<String> {
+    pub(crate) fn trash_path(&self, rel: &str, is_dir: bool) -> Result<String> {
         let trash = self.root.join(TRASH);
         if std::fs::symlink_metadata(&trash)
             .is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink())
@@ -447,7 +447,7 @@ impl Vault {
             .ok_or_else(|| Error::AlreadyExists(rel.to_string()))
     }
 
-    fn commit(&mut self, lock: &vaultdb_write::VaultLock, ops: &[TxnOp]) -> Result<()> {
+    pub(crate) fn commit(&mut self, lock: &vaultdb_write::VaultLock, ops: &[TxnOp]) -> Result<()> {
         let ops_dir = self.root.join(vaultdb_core::OPS_DIR);
         let out = txn::commit(&self.root, &ops_dir, lock, ops).map_err(|e| Error::Io {
             path: ops.first().map_or_else(String::new, op_path),

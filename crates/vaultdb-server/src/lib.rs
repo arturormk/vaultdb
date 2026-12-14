@@ -93,7 +93,12 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
         ))
         .layer(middleware::from_fn(local_only))
         .layer(middleware::from_fn_with_state(log, trace))
+        // Room for a 16 MB attachment as base64 inside a JSON request.
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
 }
+
+/// Largest HTTP request body: a 16 MB file is ~21.4 MB as base64.
+pub const BODY_LIMIT: usize = 24 << 20;
 
 /// Serve HTTP on a loopback address until the process is stopped.
 ///

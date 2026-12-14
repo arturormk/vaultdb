@@ -154,6 +154,8 @@ Projects/Alpha.md:11-13 § Risks
 | `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
 | `vaultdb mv <path> <new path or folder/> [--expect REV] [--allow-unfixed-links]` | Move or rename a note, attachment or folder and update every link to what moved. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
 | `vaultdb rm <path> [--permanent] [--expect REV]` | Delete a file or folder into the vault's `.trash/` folder (a file also for good). |
+| `vaultdb attach <file> <path> [--embed-in NOTE --note-revision REV [--heading H]]` | Store a local file (image, PDF, ...) at exactly `<path>`, never replacing anything, and optionally embed it in a note in the same change. See [Attachments](#attachments). |
+| `vaultdb attach <file> <path> --replace REV` | Give the attachment at `<path>` a new version of the same type; the old one goes to `.trash/`. |
 | `vaultdb serve [--stdio \| --port N]` | Run the [MCP server and JSON API](#the-mcp-server-and-json-api). |
 
 Values are JSON when they parse as JSON (`5`, `true`, `null`, `["a","b"]`) and
@@ -442,6 +444,44 @@ folders only go to the trash (empty it in Obsidian). Links to
 a deleted note are not changed; the result lists the notes that still link to
 it.
 
+### Attachments
+
+`attach_file` (MCP and JSON API) and `vaultdb attach` add a binary file, such
+as an image or a PDF, to the vault.
+
+- **The caller chooses the exact path**, folder and file name included
+  (`Attachments/2026/diagram.png`), so a client can keep whatever layout it
+  uses. VaultDB has no default attachment folder and never renames a file.
+  Missing folders are created. If anything already exists at the path, the
+  call is refused: it never replaces or renames.
+- **Over MCP and the JSON API the bytes travel as base64** in
+  `content_base64` (a `data:` URL prefix, line breaks and the URL-safe
+  alphabet are accepted), at most 16 MB of file. The CLI reads a local file.
+  The server never reads files from your disk on an agent's behalf.
+- **The content must match the extension.** A PNG named `.pdf`, or bytes
+  that are not a PDF named `.pdf`, are refused, with what the content really
+  is. This catches mixed-up files and broken encodings. Formats whose bytes
+  can't be told apart (CSV, SVG, plain text) are accepted as named. `.md` is
+  refused: notes are made with `create_note`.
+- **Embedding in the same change.** With `embed_in` (a note) and its
+  `note_revision`, the note also gets `![[file]]` at its end, or at the end of
+  the section under `heading`. The embed uses the shortest name that reaches
+  the file alone (`![[diagram.png]]`, or `![[2026/diagram.png]]` when the name
+  exists twice). The file and the note change in one transaction: either both
+  happen or neither does.
+
+`replace_file` and `vaultdb attach --replace REV` give an attachment a new
+version: same path, same type (a `.png` stays a PNG), and only at the
+revision given. The old version is kept in `.trash/`, under its path there,
+in the same transaction. Links don't change; the result lists the notes that
+embed or link to the file. To rename or move an attachment, use `move_note`
+(every embed follows); to delete one, `delete_note`.
+
+`read_note` and `vaultdb read` on a file that is not text return its details
+instead of its content: size, type, width and height for images, the notes
+that embed or link to it, and the revision that `replace_file` and
+`delete_note` need.
+
 ## The MCP server and JSON API
 
 `vaultdb serve` gives agents and programs the same engine as the command line.
@@ -516,12 +556,14 @@ its real address and token path filled in.
 | `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
-| `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. |
+| `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. For an image, PDF or other binary file: its size, type, image dimensions, the notes linking to it, and its revision (`file`). |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `edit_body` | write | Edit the body without rewriting the rest: `path`, `expected_revision`, `edits` (`set_task`, `append`, `replace_section`, `replace_text`; see [Editing note bodies](#editing-note-bodies)). Returns the new revision and the lines each edit wrote. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
 | `move_note` | write | Move or rename a note, attachment or folder and update every link to what moved: `path`, `new_path` (a note keeps its extension, and goes into an existing folder or one ending in `/`; for a folder, its own new path), optional `expected_revision` (files only) and `allow_unfixed_links`. Returns the notes whose links changed and `other_mentions` of the old name. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
 | `delete_note` | write | Move a file or folder to the vault's `.trash/` (a file also `permanent: true`): `path`, optional `expected_revision`. Returns the notes that still link to it. |
+| `attach_file` | write | Add an image, PDF or other file at exactly `path` (never replacing anything): `content_base64` (at most 16 MB), optional `embed_in` + `note_revision` (+ `heading`) to embed it in a note in the same change. See [Attachments](#attachments). |
+| `replace_file` | write | A new version of an attachment, same path and type: `path`, `content_base64`, `expected_revision`. The old version is kept in `.trash/`. |
 | `replace_note` | write | Rewrite a whole note: `path`, `content`, `expected_revision`. |
 
 - Every change to an existing note needs the revision from `read_note`.
