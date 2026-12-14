@@ -3,7 +3,7 @@
 Filesystem-native, Markdown-backed database service over an Obsidian-compatible vault.
 Core principle: **the vault is the database; everything else is derived infrastructure.**
 
-Project status: spikes done; first core slice (read side: index, query, search) built. The proposed stack is a Rust core
+Project status: spikes done; core read side (index, query, search) and verified writes built. The proposed stack is a Rust core
 (`docs/CHOOSING-TECH-STACK.md`); see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5.
 
 ## Design documents
@@ -61,8 +61,13 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   (ported from fts-lab). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
   and must match the views in `src/schema.rs`; bump `schema::VERSION` when
   either changes.
-- `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`
-  (`-C <vault>`, `--format json`).
+- `crates/vaultdb-write/`: verified single-file writes (D4 verify-exchange),
+  no-replace creation, conflict copies, the vault write lock.
+- `crates/vaultdb-engine/`: the one API over index and writes that every
+  interface uses (C19, D8); path checks for writes live here.
+- `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
+  `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
+  `write` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).

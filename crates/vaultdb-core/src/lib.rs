@@ -17,7 +17,10 @@ pub mod scan;
 pub use links::{Resolution, Resolver};
 pub use note::{Link, LinkKind, Note, PropRow, Section, Tag, TagSource, Task, parse_note};
 pub use revision::{file_revision, revision};
-pub use scan::{DEFAULT_EXCLUDES, FileEntry, Scan, ScanOptions, is_conflict_copy, scan};
+pub use scan::{
+    DEFAULT_EXCLUDES, DEFAULT_INCLUDE_HIDDEN, FileEntry, OPS_DIR, Scan, ScanOptions,
+    is_conflict_copy, scan,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

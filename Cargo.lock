@@ -2990,7 +2990,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
- "vaultdb-index",
+ "vaultdb-engine",
+ "vaultdb-write",
 ]
 
 [[package]]
@@ -3002,6 +3003,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "vaultdb-frontmatter",
+]
+
+[[package]]
+name = "vaultdb-engine"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "vaultdb-core",
+ "vaultdb-index",
+ "vaultdb-write",
 ]
 
 [[package]]
@@ -3024,6 +3036,16 @@ dependencies = [
  "thiserror",
  "unicode-normalization",
  "vaultdb-core",
+]
+
+[[package]]
+name = "vaultdb-write"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
+ "vaultdb-core",
+ "vaultdb-frontmatter",
 ]
 
 [[package]]

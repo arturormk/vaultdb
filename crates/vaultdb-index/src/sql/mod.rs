@@ -21,7 +21,11 @@ fn text(v: ValueRef) -> Option<String> {
 
 /// Register the late-typing functions (§9.2) on a connection.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    // DIRECTONLY: callable from queries, never from a schema (view, trigger)
+    // stored in the index file.
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
     macro_rules! reg {
         ($name:expr, $n:expr, $f:expr) => {{
             conn.create_scalar_function($name, $n, flags, move |ctx| {

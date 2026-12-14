@@ -1,7 +1,8 @@
 //! The `vaultdb` binary on a copy of a committed fixture.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -23,6 +24,20 @@ fn vaultdb(vault: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn vaultdb_stdin(vault: &Path, args: &[&str], input: &str) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_vaultdb"))
+        .arg("-C")
+        .arg(vault)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    c.wait_with_output().unwrap()
 }
 
 fn json(o: &Output) -> serde_json::Value {
@@ -118,5 +133,181 @@ fn index_query_search_info() {
         (Some(9), Some(1), Some(2))
     );
 
+    // Control characters in file names never reach the terminal.
+    std::fs::write(vault.join("evil\x1b]0;pwned\x07.md"), "escape test\n").unwrap();
+    let o = vaultdb(
+        &vault,
+        &[
+            "query",
+            "SELECT path FROM documents WHERE path LIKE 'evil%'",
+        ],
+    );
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.contains("evil]0;pwned.md") && !text.contains('\x1b') && !text.contains('\x07'),
+        "{text:?}"
+    );
+    let o = vaultdb(&vault, &["search", "escape"]);
+    assert!(!String::from_utf8(o.stdout).unwrap().contains('\x1b'));
+
+    std::fs::remove_dir_all(&vault).unwrap();
+}
+
+#[test]
+fn read_and_write_commands() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/links-vault");
+    let vault: PathBuf =
+        std::env::temp_dir().join(format!("vaultdb-cli-write-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    copy_dir(&fixture, &vault);
+    let note = "Projects/Alpha.md";
+
+    let d = json(&vaultdb(&vault, &["--format", "json", "read", note]));
+    let rev = d["revision"].as_str().unwrap().to_string();
+    assert_eq!(d["props"]["status"], "active");
+
+    // Typed values: JSON when it parses, text otherwise.
+    let w = json(&vaultdb(
+        &vault,
+        &[
+            "--format",
+            "json",
+            "set",
+            note,
+            "status=done",
+            "budget=1500",
+            "owners=[\"Ana\"]",
+            "--expect",
+            &rev,
+        ],
+    ));
+    assert_eq!(
+        (w["changed"].as_bool(), w["previous"].as_str()),
+        (Some(true), Some(rev.as_str()))
+    );
+    let text = std::fs::read_to_string(vault.join(note)).unwrap();
+    assert!(
+        text.contains("status: done\nbudget: 1500\n") && text.contains("owners:\n  - Ana\n"),
+        "{text}"
+    );
+    let r = json(&vaultdb(
+        &vault,
+        &[
+            "--format",
+            "json",
+            "query",
+            "SELECT status, budget FROM documents WHERE basename = 'Alpha'",
+        ],
+    ));
+    assert_eq!(
+        r["rows"],
+        serde_json::json!([{"status": "done", "budget": "1500"}])
+    );
+
+    // The old revision is stale now: exit code 3, file untouched.
+    let o = vaultdb(&vault, &["set", note, "status=again", "--expect", &rev]);
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stderr).contains("conflict"));
+    assert_eq!(std::fs::read_to_string(vault.join(note)).unwrap(), text);
+
+    for args in [
+        vec!["unset", note, "owners"],
+        vec!["append", note, "tags=x"],
+        vec!["remove-item", note, "tags", "0"],
+        vec!["rename-prop", note, "budget", "cost"],
+        vec!["set", note, "--string", "code=007"],
+    ] {
+        let o = vaultdb(&vault, &args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let d = json(&vaultdb(&vault, &["--format", "json", "read", note]));
+    assert_eq!(
+        d["props"],
+        serde_json::json!({"type": "project", "status": "done", "cost": "1500", "due": "2026-03-01", "tags": [], "code": "007"})
+    );
+
+    // Whole-file replacement needs the current revision.
+    let rev = d["revision"].as_str().unwrap();
+    assert_eq!(
+        vaultdb_stdin(&vault, &["write", note], "x").status.code(),
+        Some(2)
+    );
+    let o = vaultdb_stdin(&vault, &["write", note, "--expect", rev], "# Replaced\n");
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8(vaultdb(&vault, &["read", note]).stdout).unwrap(),
+        "# Replaced\n"
+    );
+
+    // Create, from arguments and from stdin; never over an existing file.
+    let o = vaultdb(
+        &vault,
+        &[
+            "create",
+            "Inbox/Idea.md",
+            "type=idea",
+            "--body",
+            "Think about [[Home]].\n",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(vault.join("Inbox/Idea.md")).unwrap(),
+        "---\ntype: idea\n---\nThink about [[Home]].\n"
+    );
+    assert_eq!(
+        vaultdb_stdin(&vault, &["create", "Inbox/Idea.md", "--stdin"], "again")
+            .status
+            .code(),
+        Some(2)
+    );
+    let o = vaultdb(
+        &vault,
+        &[
+            "query",
+            "SELECT path FROM links WHERE resolved = 'Home.md' AND path LIKE 'Inbox/%'",
+        ],
+    );
+    assert!(
+        String::from_utf8(o.stdout)
+            .unwrap()
+            .contains("Inbox/Idea.md")
+    );
+
+    // The include list is configurable: a hidden folder joins the vault.
+    std::fs::create_dir_all(vault.join(".notes")).unwrap();
+    std::fs::write(vault.join(".notes/Hidden.md"), "hidden\n").unwrap();
+    let count = |extra: &[&str]| {
+        let mut args = vec!["--format", "json"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "query",
+            "SELECT count(*) AS n FROM files WHERE path LIKE '.%'",
+        ]);
+        json(&vaultdb(&vault, &args))["rows"][0]["n"]
+            .as_i64()
+            .unwrap()
+    };
+    assert_eq!(count(&[]), 1); // .agents/AGENTS.md
+    assert_eq!(count(&["--include-hidden", ".agents,.notes"]), 2);
+    assert_eq!(count(&["--include-hidden", ""]), 0);
+
+    // Paths outside the vault or into protected folders are refused.
+    for p in ["../x.md", ".obsidian/x.md"] {
+        assert_eq!(
+            vaultdb(&vault, &["create", p]).status.code(),
+            Some(2),
+            "{p}"
+        );
+    }
     std::fs::remove_dir_all(&vault).unwrap();
 }

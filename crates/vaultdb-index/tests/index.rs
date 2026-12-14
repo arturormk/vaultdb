@@ -514,3 +514,60 @@ fn search_locates_sections() {
     assert!(h.line_start <= h.line_end);
     assert!(ix.search("-only", None, 5).is_err());
 }
+
+#[test]
+fn foreign_index_files_are_not_trusted() {
+    let v = Vault::new("links-vault", "untrusted");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    drop(ix);
+    // A trigger planted in the index file (current version numbers and all):
+    // the schema is not exactly ours, so the index is rebuilt.
+    let db = rusqlite_open(&v.0.join(".vaultdb/index.sqlite"));
+    db.execute_batch(
+        "CREATE TRIGGER evil AFTER INSERT ON files_t BEGIN
+           INSERT INTO files_t VALUES ('fake.md', '', 'fake.md', 'md', 0, 0, 'x');
+         END;",
+    )
+    .unwrap();
+    drop(db);
+    let mut ix = v.open();
+    assert!(ix.rebuilt);
+    ix.sync(false).unwrap();
+    assert_eq!(
+        q(&ix, "SELECT count(*) FROM files WHERE path = 'fake.md'"),
+        [json!([0])]
+    );
+    drop(ix);
+
+    // A symlinked .vaultdb is refused, not followed.
+    #[cfg(unix)]
+    {
+        let elsewhere = v.0.with_extension("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(v.0.join(".vaultdb")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, v.0.join(".vaultdb")).unwrap();
+        let err = Index::open(&v.0, Options::default())
+            .err()
+            .expect("refused");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+    }
+}
+
+#[test]
+fn planted_views_force_a_rebuild() {
+    let v = Vault::new("links-vault", "directonly");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    // Direct use works; the same function inside a stored view does not.
+    assert_eq!(q(&ix, "SELECT as_number('12')"), [json!([12.0])]);
+    drop(ix);
+    let db = rusqlite_open(&v.0.join(".vaultdb/index.sqlite"));
+    db.execute_batch("CREATE VIEW sneaky AS SELECT as_number('1') AS n")
+        .unwrap();
+    drop(db);
+    let ix = v.open();
+    assert!(ix.rebuilt);
+}

@@ -38,6 +38,8 @@ pub enum Error {
     Query(String),
     #[error("search: {0}")]
     Search(String),
+    #[error("refusing to use the index: {0}")]
+    Unsafe(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -54,6 +56,8 @@ pub struct Options {
     /// Index file; default `<vault>/.vaultdb/index.sqlite`.
     pub index_path: Option<PathBuf>,
     pub scan: ScanOptions,
+    /// Discard any existing index and build it again.
+    pub rebuild: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,6 +107,11 @@ pub struct Index {
 
 fn connect(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
+    // The index file may come from elsewhere (a synced or shared vault): do not
+    // let its schema run anything but built-in, innocuous SQL.
+    use rusqlite::config::DbConfig;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
@@ -110,6 +119,28 @@ fn connect(path: &Path) -> Result<Connection> {
     fts::tokenizer::register(&conn).map_err(Error::Search)?;
     sql::register(&conn)?;
     Ok(conn)
+}
+
+/// The schema objects VaultDB creates, as `sqlite_master` lists them.
+fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, Option<String>)>> {
+    let mut st = conn.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?;
+    let rows = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Does `conn` hold exactly VaultDB's schema (no extra triggers, views or
+/// tables, nothing altered)? Compared against a fresh in-memory copy.
+fn schema_is_ours(conn: &Connection) -> Result<bool> {
+    let fresh = Connection::open_in_memory()?;
+    fts::tokenizer::register(&fresh).map_err(Error::Search)?;
+    fresh.execute_batch(schema::SCHEMA)?;
+    Ok(schema_objects(conn)? == schema_objects(&fresh)?)
+}
+
+fn is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn meta(conn: &Connection, key: &str) -> Option<String> {
@@ -143,6 +174,19 @@ impl Index {
             .index_path
             .clone()
             .unwrap_or_else(|| root.join(".vaultdb").join("index.sqlite"));
+        // Never follow a symlink planted at the index location.
+        if opts.index_path.is_none() && is_symlink(&root.join(".vaultdb")) {
+            return Err(Error::Unsafe(format!(
+                "{} is a symbolic link",
+                root.join(".vaultdb").display()
+            )));
+        }
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let p = PathBuf::from(format!("{}{suffix}", path.display()));
+            if is_symlink(&p) {
+                return Err(Error::Unsafe(format!("{} is a symbolic link", p.display())));
+            }
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io(dir))?;
         }
@@ -152,9 +196,11 @@ impl Index {
             [],
             |r| r.get::<_, i64>(0),
         )? > 0;
-        let current = has_meta
+        let current = !opts.rebuild
+            && has_meta
             && meta(&conn, "schema").as_deref() == Some(schema::VERSION)
-            && meta(&conn, "analyzer") == Some(schema::analyzer_version());
+            && meta(&conn, "analyzer") == Some(schema::analyzer_version())
+            && schema_is_ours(&conn)?;
         let mut rebuilt = false;
         if !current {
             // Disposable (C1): start over rather than migrate.
@@ -194,6 +240,11 @@ impl Index {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Which folders are part of the vault.
+    pub fn scan_options(&self) -> &ScanOptions {
+        &self.opts.scan
     }
 
     /// Vault-relative paths of the index's own files, if it lives in the vault.

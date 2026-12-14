@@ -1,7 +1,12 @@
-//! `vaultdb`: index, query and search a vault from the command line.
+//! `vaultdb`: index, query, search, read and edit a vault from the command line.
 //!
-//! Every command brings the index up to date first (cheap when little has
-//! changed), so results always reflect the files on disk (C1).
+//! Index, query, search and info bring the index up to date first (cheap when
+//! little has changed), so results always reflect the files on disk (C1).
+//! Writes go through the engine: verified against a revision, never silently
+//! overwriting an external change (C12), and visible to the next query.
+//!
+//! Exit codes: 0 success, 1 no search match, 2 error, 3 conflict (the file is
+//! not at the expected revision; nothing was written).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,7 +14,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
-use vaultdb_index::{Index, Options};
+use vaultdb_engine::{Error as EngineError, Op, Options, Value, Vault, Written};
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +35,15 @@ struct Cli {
     /// Index file. Default: <vault>/.vaultdb/index.sqlite
     #[arg(long, env = "VAULTDB_INDEX", global = true)]
     index: Option<PathBuf>,
+    /// Hidden folders that are part of the vault (comma-separated; replaces
+    /// the default, `.agents`). Every other hidden folder is ignored.
+    #[arg(
+        long,
+        env = "VAULTDB_INCLUDE_HIDDEN",
+        value_delimiter = ',',
+        global = true
+    )]
+    include_hidden: Option<Vec<String>>,
     /// Output format.
     #[arg(long, value_enum, default_value_t = Format::Table, global = true)]
     format: Format,
@@ -74,6 +88,113 @@ enum Cmd {
     },
     /// Show the vault and index status.
     Info,
+    /// Print a file. With --format json: path, revision, properties and content.
+    Read { path: String },
+    /// Create a note that does not exist yet, with properties KEY=VALUE.
+    Create {
+        path: String,
+        #[arg(value_name = "KEY=VALUE")]
+        props: Vec<String>,
+        /// Body text (default: empty).
+        #[arg(long, conflicts_with = "stdin")]
+        body: Option<String>,
+        /// Read the body from standard input.
+        #[arg(long)]
+        stdin: bool,
+        #[command(flatten)]
+        values: ValueArgs,
+    },
+    /// Set properties. VALUE is JSON if it parses (5, true, null, ["a","b"]), else text.
+    Set {
+        path: String,
+        #[arg(value_name = "KEY=VALUE", required = true)]
+        assignments: Vec<String>,
+        #[command(flatten)]
+        values: ValueArgs,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Remove properties.
+    Unset {
+        path: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Append an item to a list property.
+    Append {
+        path: String,
+        #[arg(value_name = "KEY=VALUE")]
+        assignment: String,
+        #[command(flatten)]
+        values: ValueArgs,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Remove the item at POSITION (from 0) of a list property.
+    RemoveItem {
+        path: String,
+        key: String,
+        position: usize,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Rename a property, keeping its value as written.
+    RenameProp {
+        path: String,
+        from: String,
+        to: String,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Replace a whole file with standard input.
+    Write {
+        path: String,
+        /// The revision being replaced (from `read --format json`). Required.
+        #[arg(long, required = true)]
+        expect: String,
+    },
+}
+
+#[derive(clap::Args)]
+struct ValueArgs {
+    /// Treat every VALUE as text, even if it looks like JSON.
+    #[arg(long)]
+    string: bool,
+}
+
+#[derive(clap::Args)]
+struct Expect {
+    /// Only write if the file is at this revision. Without it, the edit
+    /// applies to the file as it is now (still verified while writing).
+    #[arg(long, value_name = "REVISION")]
+    expect: Option<String>,
+}
+
+fn value(text: &str, args: &ValueArgs) -> Result<Value, String> {
+    if !args.string
+        && let Ok(j) = serde_json::from_str::<Json>(text)
+    {
+        return vaultdb_engine::yaml_value(&j);
+    }
+    Ok(Value::Str(text.to_string()))
+}
+
+fn assignment(a: &str, args: &ValueArgs) -> Result<(String, Value), String> {
+    let (k, v) = a
+        .split_once('=')
+        .ok_or_else(|| format!("expected KEY=VALUE, got {a:?}"))?;
+    if k.is_empty() {
+        return Err(format!("empty property name in {a:?}"));
+    }
+    Ok((k.to_string(), value(v, args)?))
+}
+
+fn read_stdin() -> std::io::Result<String> {
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+    Ok(s)
 }
 
 fn main() -> ExitCode {
@@ -81,8 +202,11 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("vaultdb: {e}");
-            ExitCode::from(2)
+            eprintln!("vaultdb: {}", safe(&e.to_string()));
+            let conflict = e
+                .downcast_ref::<EngineError>()
+                .is_some_and(|e| matches!(e, EngineError::Conflict { .. }));
+            ExitCode::from(if conflict { 3 } else { 2 })
         }
     }
 }
@@ -90,26 +214,32 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let opts = Options {
         index_path: cli.index.clone(),
+        rebuild: matches!(cli.cmd, Cmd::Index { rebuild: true, .. }),
         ..Default::default()
     };
-    if let Cmd::Index { rebuild: true, .. } = cli.cmd {
-        let path = cli
-            .index
-            .clone()
-            .unwrap_or_else(|| cli.vault.join(".vaultdb").join("index.sqlite"));
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let p = PathBuf::from(format!("{}{suffix}", path.display()));
-            if p.exists() {
-                std::fs::remove_file(&p)?;
-            }
+    let mut opts = opts;
+    if let Some(list) = &cli.include_hidden {
+        opts.scan.include_hidden = list
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let mut vault = Vault::open(&cli.vault, opts)?;
+    let reads_index = matches!(
+        cli.cmd,
+        Cmd::Index { .. } | Cmd::Query { .. } | Cmd::Search { .. } | Cmd::Info
+    );
+    let report = if reads_index {
+        let full = matches!(cli.cmd, Cmd::Index { full: true, .. });
+        let r = vault.sync(full)?;
+        for e in &r.errors {
+            eprintln!("warning: {}", safe(e));
         }
-    }
-    let mut index = Index::open(&cli.vault, opts)?;
-    let full = matches!(cli.cmd, Cmd::Index { full: true, .. });
-    let report = index.sync(full)?;
-    for e in &report.errors {
-        eprintln!("warning: {e}");
-    }
+        r
+    } else {
+        Default::default()
+    };
     let out = &mut std::io::stdout().lock();
     match cli.cmd {
         Cmd::Index { .. } => {
@@ -117,7 +247,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let v = json!({
                     "files": report.files, "documents": report.documents, "added": report.added,
                     "updated": report.updated, "removed": report.removed, "touched": report.touched,
-                    "errors": report.errors, "elapsed_ms": report.elapsed_ms as u64, "rebuilt": index.rebuilt,
+                    "errors": report.errors, "elapsed_ms": report.elapsed_ms as u64, "rebuilt": vault.index().rebuilt,
                 });
                 writeln!(out, "{v}")?;
             } else {
@@ -135,7 +265,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         String::new()
                     },
                     report.elapsed_ms,
-                    if index.rebuilt { ", new index" } else { "" },
+                    if vault.index().rebuilt {
+                        ", new index"
+                    } else {
+                        ""
+                    },
                 )?;
             }
         }
@@ -145,10 +279,10 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             explain,
         } => {
             if explain {
-                writeln!(out, "{}", index.rewrite(&sql)?)?;
+                writeln!(out, "{}", vault.index().rewrite(&sql)?)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let r = index.query(&sql, limit)?;
+            let r = vault.query(&sql, limit)?;
             if cli.format == Format::Json {
                 let rows: Vec<Json> = r
                     .rows
@@ -183,7 +317,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             r#where,
             limit,
         } => {
-            let hits = index.search(&query, r#where.as_deref(), limit)?;
+            let hits = vault.search(&query, r#where.as_deref(), limit)?;
             if cli.format == Format::Json {
                 let v: Vec<Json> = hits
                     .iter()
@@ -198,14 +332,20 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     let head = if h.heading.is_empty() {
                         String::new()
                     } else {
-                        format!(" § {}", h.heading)
+                        format!(" § {}", safe(&h.heading))
                     };
-                    writeln!(out, "{}:{}-{}{head}", h.path, h.line_start, h.line_end)?;
+                    writeln!(
+                        out,
+                        "{}:{}-{}{head}",
+                        safe(&h.path),
+                        h.line_start,
+                        h.line_end
+                    )?;
                     if !h.snippet.is_empty() {
                         writeln!(
                             out,
                             "    {}",
-                            h.snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+                            safe(&h.snippet.split_whitespace().collect::<Vec<_>>().join(" "))
                         )?;
                     }
                 }
@@ -216,7 +356,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         Cmd::Info => {
-            let i = index.info()?;
+            let i = vault.info()?;
             let v = json!({
                 "vault": i.vault, "index": i.index, "schema": i.schema, "analyzer": i.analyzer,
                 "files": i.files, "documents": i.documents, "frontmatter_errors": i.fm_errors,
@@ -231,22 +371,163 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 }
             }
         }
+        Cmd::Read { path } => {
+            let d = vault.read(&path)?;
+            if cli.format == Format::Json {
+                let v = json!({ "path": d.path, "revision": d.revision, "fm_status": d.fm_status,
+                                "props": d.props, "content": d.content });
+                writeln!(out, "{v}")?;
+            } else {
+                out.write_all(d.content.as_bytes())?;
+            }
+        }
+        Cmd::Create {
+            path,
+            props,
+            body,
+            stdin,
+            values,
+        } => {
+            let mut content = match (body, stdin) {
+                (Some(b), _) => b,
+                (None, true) => read_stdin()?,
+                (None, false) => String::new(),
+            };
+            if !props.is_empty() {
+                let ops = props
+                    .iter()
+                    .map(|a| assignment(a, &values).map(|(key, value)| Op::Set { key, value }))
+                    .collect::<Result<Vec<_>, _>>()?;
+                content = vaultdb_write::edit_all(&content, &ops)?;
+            }
+            report_write(out, cli.format, &vault.create(&path, &content)?)?;
+        }
+        Cmd::Set {
+            path,
+            assignments,
+            values,
+            expect,
+        } => {
+            let ops = assignments
+                .iter()
+                .map(|a| assignment(a, &values).map(|(key, value)| Op::Set { key, value }))
+                .collect::<Result<Vec<_>, _>>()?;
+            report_write(
+                out,
+                cli.format,
+                &vault.edit(&path, &ops, expect.expect.as_deref())?,
+            )?;
+        }
+        Cmd::Unset { path, keys, expect } => {
+            let ops: Vec<Op> = keys.into_iter().map(|key| Op::Remove { key }).collect();
+            report_write(
+                out,
+                cli.format,
+                &vault.edit(&path, &ops, expect.expect.as_deref())?,
+            )?;
+        }
+        Cmd::Append {
+            path,
+            assignment: a,
+            values,
+            expect,
+        } => {
+            let (key, item) = assignment(&a, &values)?;
+            report_write(
+                out,
+                cli.format,
+                &vault.edit(&path, &[Op::Append { key, item }], expect.expect.as_deref())?,
+            )?;
+        }
+        Cmd::RemoveItem {
+            path,
+            key,
+            position,
+            expect,
+        } => {
+            let op = Op::RemoveItem {
+                key,
+                index: position,
+            };
+            report_write(
+                out,
+                cli.format,
+                &vault.edit(&path, &[op], expect.expect.as_deref())?,
+            )?;
+        }
+        Cmd::RenameProp {
+            path,
+            from,
+            to,
+            expect,
+        } => {
+            let op = Op::Rename { from, to };
+            report_write(
+                out,
+                cli.format,
+                &vault.edit(&path, &[op], expect.expect.as_deref())?,
+            )?;
+        }
+        Cmd::Write { path, expect } => {
+            let content = read_stdin()?;
+            report_write(out, cli.format, &vault.write(&path, &content, &expect)?)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn report_write(out: &mut impl Write, format: Format, w: &Written) -> std::io::Result<()> {
+    if let Some(p) = &w.preserved {
+        eprintln!(
+            "warning: another program wrote to {} while it was being replaced; that version is kept in {}",
+            safe(&w.path),
+            safe(p)
+        );
+    }
+    if w.fallback {
+        eprintln!("note: this filesystem lacks atomic exchange; a checked rename was used (D4)");
+    }
+    if let Some(e) = &w.index_warning {
+        eprintln!(
+            "warning: written, but the index was not refreshed: {}",
+            safe(e)
+        );
+    }
+    if format == Format::Json {
+        let v = json!({ "path": w.path, "revision": w.revision, "previous": w.previous,
+                        "changed": w.changed, "preserved": w.preserved });
+        writeln!(out, "{v}")
+    } else if w.changed {
+        writeln!(out, "wrote {} {}", safe(&w.path), w.revision)
+    } else {
+        writeln!(out, "unchanged {} {}", safe(&w.path), w.revision)
+    }
+}
+
+/// Text for a terminal: whitespace controls become spaces and other control
+/// characters (escape sequences in file names or notes) are dropped.
+fn safe(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 fn cell(v: &Json) -> String {
     match v {
         Json::Null => String::new(),
-        Json::String(s) => s.clone(),
-        other => other.to_string(),
+        Json::String(s) => safe(s),
+        other => safe(&other.to_string()),
     }
 }
 
 fn table(out: &mut impl Write, cols: &[String], rows: &[Vec<String>]) -> std::io::Result<()> {
     const MAX: usize = 60;
     let clip = |s: &str| -> String {
-        let s = s.replace('\n', " ");
+        let s = safe(s);
         if s.chars().count() > MAX {
             format!("{}…", s.chars().take(MAX - 1).collect::<String>())
         } else {

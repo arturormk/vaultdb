@@ -1,0 +1,337 @@
+//! VaultDB's engine: the one API every interface uses (CLI now; HTTP and MCP
+//! next, C19). It owns the index and performs writes:
+//!
+//! - reads come from the files themselves, with their current revision;
+//! - every write verifies a revision (C12): the caller's `expected` one, or for
+//!   targeted property edits the one just read, so an external save between
+//!   that read and the write is never overwritten (D4);
+//! - a write returns only after the index reflects it (read-your-writes), and a
+//!   write that did not happen is never reported as done (C14).
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::Value as Json;
+use vaultdb_index::{Index, Info, QueryResult, SyncReport};
+use vaultdb_write::{Outcome, VaultLock};
+
+pub use vaultdb_index::{Hit, Options};
+pub use vaultdb_write::{Op, Value, yaml_value};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(
+        "invalid path {0:?}: use a vault-relative path to a Markdown note, like \"Folder/Note.md\""
+    )]
+    InvalidPath(String),
+    #[error("{0:?} is outside the vault, or reached through a symbolic link")]
+    OutsideVault(String),
+    #[error(
+        "{0:?} is inside a folder that is not part of the vault (hidden folders must be on the include list)"
+    )]
+    Protected(String),
+    #[error("no such file: {0:?}")]
+    NotFound(String),
+    #[error("already exists: {0:?}")]
+    AlreadyExists(String),
+    #[error("{0:?} is not UTF-8 text")]
+    NotText(String),
+    #[error("cannot edit {path:?}: {reason}")]
+    Edit { path: String, reason: String },
+    #[error(
+        "conflict: {path:?} is not at the expected revision (expected {expected}, current {}); nothing was written{}",
+        current.as_deref().unwrap_or("none: the file is gone"),
+        proposal.as_ref().map(|p| format!("; your version is kept in {p:?}")).unwrap_or_default()
+    )]
+    Conflict {
+        path: String,
+        expected: String,
+        current: Option<String>,
+        /// Conflict copy holding the proposed content, if one was made.
+        proposal: Option<String>,
+    },
+    #[error("busy: {0}")]
+    Busy(String),
+    #[error("{path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    Index(#[from] vaultdb_index::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A document as it is on disk now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document {
+    pub path: String,
+    pub revision: String,
+    pub content: String,
+    /// Frontmatter properties (scalars as text), parsed from `content`.
+    pub props: Json,
+    pub fm_status: &'static str,
+}
+
+/// The result of a write that happened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    pub path: String,
+    /// Revision now on disk.
+    pub revision: String,
+    /// Revision replaced; `None` for a new file.
+    pub previous: Option<String>,
+    /// False when the edit produced identical content (nothing was written).
+    pub changed: bool,
+    /// A late external write to the replaced file, kept as a conflict copy.
+    pub preserved: Option<String>,
+    /// The filesystem lacked `RENAME_EXCHANGE`; the weaker checked rename was used.
+    pub fallback: bool,
+    /// The write happened but refreshing the index failed (it will catch up
+    /// on the next sync).
+    pub index_warning: Option<String>,
+}
+
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Vault {
+    index: Index,
+    root: PathBuf,
+}
+
+fn io_err(path: &str) -> impl FnOnce(io::Error) -> Error + '_ {
+    move |source| Error::Io {
+        path: path.to_string(),
+        source,
+    }
+}
+
+impl Vault {
+    /// Open a vault and its index. Call [`Vault::sync`] to bring the index up to date.
+    pub fn open(root: &Path, opts: Options) -> Result<Vault> {
+        let index = Index::open(root, opts)?;
+        let root = index.root().to_path_buf();
+        Ok(Vault { index, root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    pub fn sync(&mut self, full: bool) -> Result<SyncReport> {
+        Ok(self.index.sync(full)?)
+    }
+
+    pub fn query(&self, sql: &str, limit: usize) -> Result<QueryResult> {
+        Ok(self.index.query(sql, limit)?)
+    }
+
+    pub fn search(&self, query: &str, filter: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+        Ok(self.index.search(query, filter, limit)?)
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        Ok(self.index.info()?)
+    }
+
+    /// Check a vault-relative path and return the absolute one. The file may
+    /// not exist yet; every existing ancestor must resolve inside the vault and
+    /// the file itself must not be a symbolic link.
+    fn resolve(&self, rel: &str, markdown_only: bool) -> Result<PathBuf> {
+        let p = Path::new(rel);
+        if rel.is_empty()
+            || rel.contains('\\')
+            || p.components().any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(Error::InvalidPath(rel.to_string()));
+        }
+        if markdown_only
+            && !rel
+                .rsplit_once('.')
+                .is_some_and(|(_, e)| e.eq_ignore_ascii_case("md"))
+        {
+            return Err(Error::InvalidPath(rel.to_string()));
+        }
+        // Only into folders that are part of the vault: never `.vaultdb`, and
+        // never a hidden folder that is not on the include list (D6).
+        if !self.index.scan_options().includes_path(rel) {
+            return Err(Error::Protected(rel.to_string()));
+        }
+        let full = self.root.join(p);
+        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(Error::OutsideVault(rel.to_string()));
+        }
+        let mut ancestor = full.parent();
+        while let Some(a) = ancestor {
+            if a.exists() {
+                let c = a.canonicalize().map_err(io_err(rel))?;
+                if !c.starts_with(&self.root) {
+                    return Err(Error::OutsideVault(rel.to_string()));
+                }
+                break;
+            }
+            ancestor = a.parent();
+        }
+        Ok(full)
+    }
+
+    fn lock(&self) -> Result<VaultLock> {
+        VaultLock::acquire(&self.root.join(".vaultdb"), LOCK_TIMEOUT).map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock => Error::Busy(e.to_string()),
+            _ => Error::Io {
+                path: ".vaultdb/locks/write.lock".into(),
+                source: e,
+            },
+        })
+    }
+
+    fn rel_of(&self, p: &Path) -> String {
+        p.strip_prefix(&self.root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Read a file of the vault (any UTF-8 text file, not only notes).
+    pub fn read(&self, rel: &str) -> Result<Document> {
+        let full = self.resolve(rel, false)?;
+        let (bytes, revision) = vaultdb_write::fsx::read_rev(&full)
+            .map_err(io_err(rel))?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        let content = String::from_utf8(bytes).map_err(|_| Error::NotText(rel.to_string()))?;
+        let note = vaultdb_core::parse_note(&content);
+        Ok(Document {
+            path: rel.to_string(),
+            revision,
+            props: note.props,
+            fm_status: note.fm_status,
+            content,
+        })
+    }
+
+    /// Apply property edits to a note (D1: targeted, lossless, verified). With
+    /// `expected`, the note must be at that revision; without, the edits apply
+    /// to the content just read.
+    pub fn edit(&mut self, rel: &str, ops: &[Op], expected: Option<&str>) -> Result<Written> {
+        let full = self.resolve(rel, true)?;
+        let _lock = self.lock()?;
+        let (bytes, current) = vaultdb_write::fsx::read_rev(&full)
+            .map_err(io_err(rel))?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        if let Some(exp) = expected
+            && exp != current
+        {
+            return Err(Error::Conflict {
+                path: rel.into(),
+                expected: exp.into(),
+                current: Some(current),
+                proposal: None,
+            });
+        }
+        let text = String::from_utf8(bytes).map_err(|_| Error::NotText(rel.to_string()))?;
+        let new = vaultdb_write::edit_all(&text, ops).map_err(|e| Error::Edit {
+            path: rel.into(),
+            reason: e.to_string(),
+        })?;
+        if new == text {
+            return Ok(Written {
+                path: rel.into(),
+                revision: current.clone(),
+                previous: Some(current),
+                changed: false,
+                preserved: None,
+                fallback: false,
+                index_warning: None,
+            });
+        }
+        self.replace_verified(rel, &full, &current, new.as_bytes())
+    }
+
+    /// Replace a whole file. The caller must say which revision it replaces.
+    pub fn write(&mut self, rel: &str, content: &str, expected: &str) -> Result<Written> {
+        let full = self.resolve(rel, true)?;
+        let _lock = self.lock()?;
+        self.replace_verified(rel, &full, expected, content.as_bytes())
+    }
+
+    /// Create a note that must not exist yet.
+    pub fn create(&mut self, rel: &str, content: &str) -> Result<Written> {
+        let full = self.resolve(rel, true)?;
+        let _lock = self.lock()?;
+        vaultdb_write::create(&full, content.as_bytes()).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => Error::AlreadyExists(rel.to_string()),
+            _ => Error::Io {
+                path: rel.into(),
+                source: e,
+            },
+        })?;
+        let revision = vaultdb_core::revision(content.as_bytes());
+        Ok(self.written(rel, revision, None, None, false))
+    }
+
+    fn replace_verified(
+        &mut self,
+        rel: &str,
+        full: &Path,
+        expected: &str,
+        new: &[u8],
+    ) -> Result<Written> {
+        match vaultdb_write::replace(full, expected, new).map_err(io_err(rel))? {
+            Outcome::Committed {
+                preserved,
+                fallback,
+            } => {
+                let preserved = preserved.map(|p| self.rel_of(&p));
+                let revision = vaultdb_core::revision(new);
+                Ok(self.written(
+                    rel,
+                    revision,
+                    Some(expected.to_string()),
+                    preserved,
+                    fallback,
+                ))
+            }
+            Outcome::Conflict { current, proposal } => {
+                let proposal = proposal.map(|p| self.rel_of(&p));
+                // A conflict copy is a new file: let the index see it.
+                if proposal.is_some() {
+                    let _ = self.index.sync(false);
+                }
+                Err(Error::Conflict {
+                    path: rel.into(),
+                    expected: expected.into(),
+                    current,
+                    proposal,
+                })
+            }
+        }
+    }
+
+    /// Refresh the index, then describe the write (read-your-writes).
+    fn written(
+        &mut self,
+        rel: &str,
+        revision: String,
+        previous: Option<String>,
+        preserved: Option<String>,
+        fallback: bool,
+    ) -> Written {
+        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        Written {
+            path: rel.into(),
+            revision,
+            previous,
+            changed: true,
+            preserved,
+            fallback,
+            index_warning,
+        }
+    }
+}
