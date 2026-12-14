@@ -52,10 +52,26 @@ pub struct Hit {
 pub struct Group {
     pub text: String,
     pub notes: usize,
+    /// For a group that matches no note: other ways to write it that do,
+    /// best first (a split word, a joined phrase, close spellings).
+    pub suggestions: Vec<Suggestion>,
+}
+
+/// A search term to try instead, as it would be written in a query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestion {
+    pub text: String,
+    pub notes: usize,
+}
+
+fn notes(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "note" } else { "notes" })
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SearchResult {
+    /// How the groups were combined.
+    pub mode: Match,
     pub hits: Vec<Hit>,
     /// No note matches every group: `hits` are the closest notes, each listing
     /// what it misses.
@@ -75,11 +91,30 @@ impl SearchResult {
             .groups
             .iter()
             .map(|g| {
-                let unit = if g.notes == 1 { "note" } else { "notes" };
-                format!("{} ({} {unit})", g.text, g.notes)
+                let tries = g
+                    .suggestions
+                    .iter()
+                    .map(|x| format!("{} ({})", x.text, notes(x.notes)))
+                    .collect::<Vec<_>>();
+                if tries.is_empty() {
+                    format!("{} ({})", g.text, notes(g.notes))
+                } else {
+                    format!(
+                        "{} ({}; try {})",
+                        g.text,
+                        notes(g.notes),
+                        tries.join(" or ")
+                    )
+                }
             })
             .collect::<Vec<_>>();
         let n = self.groups.len();
+        if self.mode == Match::Any {
+            return Some(format!(
+                "No note matches any word of the query: {}.",
+                counts.join(", ")
+            ));
+        }
         let mut s = if n == 1 {
             format!("No note matches {}.", counts[0])
         } else {
@@ -128,23 +163,39 @@ pub fn search(
         Match::All => s.rank(&syntax::to_fts5_boosted(&parsed), limit)?,
         Match::Any => s.rank(&syntax::to_fts5_boosted(&any), limit)?,
     };
-    let mut result = SearchResult::default();
-    let docs = if !full.is_empty() || mode == Match::Any {
+    let mut result = SearchResult {
+        mode,
+        ..Default::default()
+    };
+    let docs = if !full.is_empty() {
         full
     } else {
-        // Nothing matches every group: say how many notes match each, and
-        // offer the notes that match the most groups.
+        // Nothing matches (every group, or with `any` any word): say how many
+        // notes match each group, suggest other ways to write groups that
+        // match none, and offer the closest notes.
+        let mut vocab = None;
         for g in &parsed.must {
             let q = Query {
                 must: vec![g.clone()],
                 not: parsed.not.clone(),
             };
+            let n = s.count(&syntax::to_fts5(&q))?;
+            let suggestions = if n == 0 {
+                let v = match &mut vocab {
+                    Some(v) => v,
+                    None => vocab.insert(s.vocabulary()?),
+                };
+                s.suggest(g, &parsed.not, v)?
+            } else {
+                Vec::new()
+            };
             result.groups.push(Group {
                 text: syntax::group_text(g),
-                notes: s.count(&syntax::to_fts5(&q))?,
+                notes: n,
+                suggestions,
             });
         }
-        if parsed.must.len() < 2 {
+        if mode == Match::Any || parsed.must.len() < 2 {
             Vec::new()
         } else {
             // Ranked as `match: any` ranks: by BM25, so a rare word counts
@@ -242,6 +293,117 @@ impl Search<'_> {
             .query_row(&sql, [fts], |r| r.get::<_, i64>(0))
             .map(|n| n as usize)
             .map_err(e)
+    }
+
+    /// The index vocabulary: token -> notes. Tokens are folded words and
+    /// their stems.
+    fn vocabulary(&self) -> Result<HashMap<String, usize>, String> {
+        let mut st = self
+            .conn
+            .prepare("SELECT term, doc FROM fts_vocab")
+            .map_err(e)?;
+        st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })
+        .map_err(e)?
+        .collect::<Result<_, _>>()
+        .map_err(e)
+    }
+
+    /// Other ways to write a group that matches no note, best first: a word
+    /// split in two (`FullHD` -> `"Full HD"`) or a phrase joined (`"e mail"`
+    /// -> `email`), which keep every letter; then close spellings (edit
+    /// distance 1, or 2 for words of 8+ letters, as in spike 3), nearest and
+    /// most used first. Each is counted within the filter (minus excluded
+    /// words); only those that match notes are kept.
+    fn suggest(
+        &self,
+        group: &[Clause],
+        not: &[Clause],
+        vocab: &HashMap<String, usize>,
+    ) -> Result<Vec<Suggestion>, String> {
+        const MAX: usize = 3;
+        let mut cands: Vec<(Clause, String)> = Vec::new();
+        for c in group {
+            match c {
+                Clause::Term(t) => {
+                    let chars: Vec<usize> = t.char_indices().map(|(i, _)| i).collect();
+                    if chars.len() <= 30 {
+                        // Halves of at least two letters, both known words.
+                        for &i in chars.iter().skip(2).take(chars.len().saturating_sub(3)) {
+                            let (l, r) = t.split_at(i);
+                            if vocab.contains_key(&analyzer::fold(l))
+                                && vocab.contains_key(&analyzer::fold(r))
+                            {
+                                let p = Clause::Phrase(vec![l.to_string(), r.to_string()]);
+                                cands.push((p, format!("\"{l} {r}\"")));
+                            }
+                        }
+                    }
+                    let folded = analyzer::fold(t);
+                    let max = if folded.chars().count() >= 8 { 2 } else { 1 };
+                    let mut close: Vec<(usize, std::cmp::Reverse<usize>, &str)> = vocab
+                        .iter()
+                        .filter(|(v, _)| **v != folded)
+                        .filter_map(|(v, n)| {
+                            analyzer::osa_distance(&folded, v, max)
+                                .map(|d| (d, std::cmp::Reverse(*n), v.as_str()))
+                        })
+                        .collect();
+                    close.sort();
+                    for (_, _, v) in close.into_iter().take(MAX * 3) {
+                        // A stem (`resolut`) is shown as a note writes it.
+                        let word = self.as_written(v).unwrap_or_else(|| v.to_string());
+                        cands.push((Clause::Term(word.clone()), word));
+                    }
+                }
+                Clause::Phrase(ws) => {
+                    let joined: String = ws.concat();
+                    if vocab.contains_key(&analyzer::fold(&joined)) {
+                        cands.push((Clause::Term(joined.clone()), joined));
+                    }
+                }
+                Clause::Prefix(_) => {}
+            }
+        }
+        let mut out: Vec<Suggestion> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (clause, text) in cands {
+            if out.len() == MAX {
+                break;
+            }
+            if !seen.insert(analyzer::fold(&text)) {
+                continue;
+            }
+            let q = Query {
+                must: vec![vec![clause]],
+                not: not.to_vec(),
+            };
+            let n = self.count(&syntax::to_fts5(&q))?;
+            if n > 0 {
+                out.push(Suggestion { text, notes: n });
+            }
+        }
+        Ok(out)
+    }
+
+    /// A vocabulary token (folded word or stem) as a note writes it: the
+    /// first highlighted word of a section containing it.
+    fn as_written(&self, token: &str) -> Option<String> {
+        let q = format!("\"{}\"", token.replace('"', "\"\""));
+        let text: String = self
+            .conn
+            .query_row(
+                "SELECT highlight(sections_fts, 0, char(1), char(2)) || ' ' ||
+                        highlight(sections_fts, 1, char(1), char(2))
+                 FROM sections_fts WHERE sections_fts MATCH ?1 LIMIT 1",
+                [&q],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let start = text.find('\u{1}')? + 1;
+        let end = start + text[start..].find('\u{2}')?;
+        Some(text[start..end].to_string())
     }
 
     /// Which of `ids` match an FTS5 expression.
@@ -521,18 +683,18 @@ mod tests {
 
     #[test]
     fn explanation_names_groups_and_counts() {
+        let group = |text: &str, notes: usize, suggestions: Vec<Suggestion>| Group {
+            text: text.into(),
+            notes,
+            suggestions,
+        };
         let r = SearchResult {
+            mode: Match::All,
             hits: vec![],
             partial: true,
             groups: vec![
-                Group {
-                    text: "4K".into(),
-                    notes: 4,
-                },
-                Group {
-                    text: "(resolución OR resolution)".into(),
-                    notes: 37,
-                },
+                group("4K", 4, vec![]),
+                group("(resolución OR resolution)", 37, vec![]),
             ],
         };
         let s = r.explanation().unwrap();
@@ -542,5 +704,27 @@ mod tests {
             "{s}"
         );
         assert_eq!(SearchResult::default().explanation(), None);
+
+        // Suggestions, and `any` with nothing at all.
+        let tries = vec![
+            Suggestion {
+                text: "\"Full HD\"".into(),
+                notes: 2,
+            },
+            Suggestion {
+                text: "full".into(),
+                notes: 1,
+            },
+        ];
+        let r = SearchResult {
+            mode: Match::Any,
+            groups: vec![group("FullHD", 0, tries), group("zzq", 0, vec![])],
+            ..Default::default()
+        };
+        assert_eq!(
+            r.explanation().unwrap(),
+            "No note matches any word of the query: FullHD (0 notes; try \"Full HD\" (2 notes) \
+             or full (1 note)), zzq (0 notes)."
+        );
     }
 }

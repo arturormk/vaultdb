@@ -721,3 +721,57 @@ fn search_explains_an_empty_result_and_says_where_it_matched() {
     assert_eq!(r.groups.iter().map(|g| g.notes).collect::<Vec<_>>(), [0, 0]);
     assert!(r.hits.is_empty() && !r.partial);
 }
+
+#[test]
+fn search_suggests_other_ways_to_write_missing_words() {
+    let v = Vault::new("links-vault", "suggest");
+    v.write(
+        "Monitors/Panel.md",
+        "# Panel\n\nThe panel runs at Full HD.\n\n## Email\n\nSend an email.\n",
+    );
+    v.write(
+        "Monitors/Force video mode.md",
+        "# Force video mode\n\nRun xrandr to set the resolution.\n",
+    );
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let tries = |q: &str, mode: Match| -> Vec<(String, usize)> {
+        let r = ix.search(q, None, 10, mode).unwrap();
+        r.groups
+            .iter()
+            .flat_map(|g| g.suggestions.iter().map(|s| (s.text.clone(), s.notes)))
+            .collect()
+    };
+    // A word split in two; a phrase joined; close spellings, shown as written
+    // in the notes (not as stems).
+    assert_eq!(
+        tries("FullHD", Match::All)[0],
+        ("\"Full HD\"".to_string(), 1)
+    );
+    assert_eq!(tries("\"e mail\"", Match::All)[0], ("email".to_string(), 1));
+    assert_eq!(tries("xrnadr", Match::All), [("xrandr".to_string(), 1)]);
+    let t = tries("resoluton", Match::All);
+    // The fixture README also mentions (link) resolution.
+    assert_eq!(t[0], ("resolution".to_string(), 2), "{t:?}");
+    assert!(t.iter().all(|(w, _)| w != "resolut"), "{t:?}");
+    // Groups that match notes get none; nothing close, nothing suggested.
+    assert!(tries("panel zzqx", Match::All).is_empty());
+    // The explanation carries them, also for `any` with no hit at all.
+    let r = ix.search("xrnadr FullHD", None, 10, Match::Any).unwrap();
+    assert!(r.hits.is_empty());
+    let text = r.explanation().unwrap();
+    assert!(
+        text.starts_with(
+            "No note matches any word of the query: xrnadr (0 notes; try xrandr (1 note))"
+        ),
+        "{text}"
+    );
+    // The filter applies to suggestions too.
+    assert!(
+        ix.search("xrnadr", Some("folder = 'Projects'"), 10, Match::All)
+            .unwrap()
+            .groups[0]
+            .suggestions
+            .is_empty()
+    );
+}

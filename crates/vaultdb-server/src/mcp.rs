@@ -137,7 +137,8 @@ impl VaultMcp {
                        ~/apps/influxd, 192.168.1.10, --mode). OR joins only its \
                        neighbours: `a b OR c` means a AND (b OR c). Set match \"any\" to find \
                        notes with any of the words. When no note matches every group, the \
-                       result says so (partial: true, with each group's note count and an \
+                       result says so (partial: true, with each group's note count, other \
+                       ways to write a group that matches nothing, and an \
                        explanation) and returns the closest notes, each listing what it \
                        misses: an empty or partial result does not mean the vault lacks the \
                        answer; try other words. Optional `where` restricts to notes matching \

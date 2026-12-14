@@ -418,7 +418,14 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 let groups: Vec<Json> = r
                     .groups
                     .iter()
-                    .map(|g| json!({ "group": g.text, "notes": g.notes }))
+                    .map(|g| {
+                        let tries: Vec<Json> = g
+                            .suggestions
+                            .iter()
+                            .map(|x| json!({ "text": x.text, "notes": x.notes }))
+                            .collect();
+                        json!({ "group": g.text, "notes": g.notes, "suggestions": tries })
+                    })
                     .collect();
                 let v = json!({ "hits": hits, "partial": r.partial, "groups": groups,
                                 "explanation": explanation });

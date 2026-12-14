@@ -209,6 +209,17 @@ pub struct GroupOut {
     pub group: String,
     /// Notes matching this group alone (within `where`).
     pub notes: i64,
+    /// For a group matching no note: other ways to write it that match notes
+    /// (a split word, a joined phrase, close spellings), best first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<SuggestionOut>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SuggestionOut {
+    /// As it would be written in a query, e.g. "\"Full HD\"".
+    pub text: String,
+    pub notes: i64,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -240,6 +251,14 @@ pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
             .map(|g| GroupOut {
                 group: g.text,
                 notes: g.notes as i64,
+                suggestions: g
+                    .suggestions
+                    .into_iter()
+                    .map(|x| SuggestionOut {
+                        text: x.text,
+                        notes: x.notes as i64,
+                    })
+                    .collect(),
             })
             .collect(),
         hits: r

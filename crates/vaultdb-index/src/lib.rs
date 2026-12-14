@@ -20,7 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value as Json;
 use vaultdb_core::{FileEntry, Resolver, ScanOptions, is_conflict_copy, parse_note, revision};
 
-pub use fts::{Group, Hit, Match, SearchResult};
+pub use fts::{Group, Hit, Match, SearchResult, Suggestion};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

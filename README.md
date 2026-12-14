@@ -269,6 +269,12 @@ Monitors/Force video mode.md:6-8 § Steps  (in text; missing 4K)
     Run [xrandr] to set the [resolution].
 ```
 
+- For a group that matches no note, it suggests other ways to write it that
+  do, with their note counts: a word split in two, a phrase joined, or a
+  close spelling, shown as a note writes it:
+  `No note matches FullHD (0 notes; try "Full HD" (2 notes)).`
+  `raspbery` gets `Raspberry`, `"e mail"` gets `email`. This also applies to
+  `--any` when nothing matches at all.
 - It says how many notes match each group, then lists the closest notes,
   ranked as `--any` ranks them, each with the groups it misses. The exit code
   is 1, as for no match at all.
