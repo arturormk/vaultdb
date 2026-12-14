@@ -106,7 +106,8 @@ impl VaultMcp {
             revision.\n\
             - conflicts (conflict copy): path, original, size, modified.\n\
             Property values are text, converted where the context is clear (compared with a \
-            number, SUM/AVG, arithmetic). Conversions: as_number(x), as_bool(x), as_date(x) \
+            number, SUM/AVG, arithmetic). ORDER BY a property sorts by value: missing, then \
+            numbers numerically, then text. Conversions: as_number(x), as_bool(x), as_date(x) \
             (ISO date or NULL). Lists and maps: contains(list, 'item'), get(map, 'key'), kind(x) \
             ('missing'|'null'|'text'|'list'|'map'). link_text(x) gives the target of a \
             [[wikilink]]. A missing property is NULL.\n\

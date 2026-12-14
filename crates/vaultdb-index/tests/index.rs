@@ -590,3 +590,31 @@ fn overview_lists_properties_folders_and_tags() {
     );
     assert!(o.tags.contains(&("home".to_string(), 1)));
 }
+
+#[test]
+fn order_by_a_property_sorts_values_not_text() {
+    let v = Vault::new("links-vault", "orderby");
+    v.write(
+        "Projects/Gamma.md",
+        "---\ntype: project\nbudget: TBD\n---\n",
+    );
+    v.write("Projects/Delta.md", "---\ntype: project\nbudget: 80\n---\n");
+    v.write("Projects/Epsilon.md", "---\ntype: project\n---\n");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let order =
+        |sql: &str| -> Vec<Json> { q(&ix, sql).into_iter().map(|r| r[0].clone()).collect() };
+    // Missing, then numbers by value (80 < 950 < 1200), then text.
+    assert_eq!(
+        order("SELECT basename FROM documents WHERE type = 'project' ORDER BY budget"),
+        ["Epsilon", "Delta", "Beta", "Alpha", "Gamma"]
+    );
+    assert_eq!(
+        order("SELECT basename FROM documents WHERE type = 'project' ORDER BY budget DESC"),
+        ["Gamma", "Alpha", "Beta", "Delta", "Epsilon"]
+    );
+    assert_eq!(
+        order("SELECT value FROM properties WHERE key = 'budget' AND idx IS NULL ORDER BY value"),
+        ["80", "950", "1200", "TBD"]
+    );
+}

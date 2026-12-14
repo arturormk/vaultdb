@@ -16,14 +16,20 @@
 //!    `TRUE`/`FALSE`, in `as_bool(...)`,
 //! 4. passes a property to the JSON-aware functions (`contains`, `kind`, `get`) as
 //!    a JSON fragment (`props -> '$."tags"'`), so lists and strings stay distinct.
+//! 5. sorts untyped values by value, not by text: an `ORDER BY` on a property (or
+//!    on `properties.value`) becomes three keys, so each value is placed by what
+//!    it is, without knowing the property's type: missing values, then numbers
+//!    in numeric order, then other text in text order (`DESC` reverses all of
+//!    it). `950` sorts before `1200`; an explicit `as_number(...)` or
+//!    `as_date(...)` is left alone.
 //!
 //! The output uses only `->`/`->>`, which SQLite and DuckDB both support, so the
 //! rewritten SQL is the same for both engines.
 
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
-    SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value, VisitMut, VisitorMut,
-    visit_expressions_mut,
+    OrderByExpr, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
+    Value, VisitMut, VisitorMut, visit_expressions_mut,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -149,6 +155,101 @@ impl Scope {
     }
 }
 
+/// Is `e` an untyped value: a property, or the `value` column of `properties`?
+fn untyped(scope: &Scope, e: &Expr) -> Result<bool, String> {
+    if scope.property(e)?.is_some() {
+        return Ok(true);
+    }
+    Ok(match e {
+        Expr::Identifier(id) => {
+            id.value.eq_ignore_ascii_case("value")
+                && !scope.select_aliases.contains(&id.value)
+                && scope.tables.values().any(|r| r == "properties")
+        }
+        Expr::CompoundIdentifier(p) if p.len() == 2 => {
+            p[1].value.eq_ignore_ascii_case("value")
+                && scope
+                    .tables
+                    .get(&p[0].value)
+                    .is_some_and(|r| r == "properties")
+        }
+        _ => false,
+    })
+}
+
+/// What an ORDER BY item sorts on, if it is an untyped value: the item itself,
+/// a SELECT alias of one, or a position (`ORDER BY 2`) naming one.
+fn sort_target(scope: &Scope, projection: &[SelectItem], e: &Expr) -> Result<Option<Expr>, String> {
+    if untyped(scope, e)? {
+        return Ok(Some(e.clone()));
+    }
+    let item = match e {
+        Expr::Value(v) => match &v.value {
+            Value::Number(n, _) => n
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| projection.get(i)),
+            _ => None,
+        },
+        Expr::Identifier(id) => projection.iter().find(
+            |it| matches!(it, SelectItem::ExprWithAlias { alias, .. } if alias.value == id.value),
+        ),
+        _ => None,
+    };
+    let inner = match item {
+        Some(SelectItem::UnnamedExpr(x)) | Some(SelectItem::ExprWithAlias { expr: x, .. }) => x,
+        _ => return Ok(None),
+    };
+    Ok(untyped(scope, inner)?.then(|| inner.clone()))
+}
+
+/// The three sort keys for an untyped value `x`.
+fn sort_keys(x: &Expr, item: &OrderByExpr) -> Vec<OrderByExpr> {
+    let class = parse_expr(&format!(
+        "CASE WHEN {x} IS NULL THEN 0 WHEN as_number({x}) IS NOT NULL THEN 1 ELSE 2 END"
+    ));
+    [class, call("as_number", x.clone()), x.clone()]
+        .into_iter()
+        .map(|expr| OrderByExpr {
+            expr,
+            options: item.options.clone(),
+            with_fill: item.with_fill.clone(),
+        })
+        .collect()
+}
+
+struct SortByValue<'a> {
+    scope: &'a Scope,
+}
+
+impl VisitorMut for SortByValue<'_> {
+    type Break = String;
+
+    fn pre_visit_query(&mut self, q: &mut Query) -> ControlFlow<String> {
+        // Only a plain SELECT: the ORDER BY of a UNION refers to result columns.
+        let SetExpr::Select(select) = q.body.as_ref() else {
+            return ControlFlow::Continue(());
+        };
+        let Some(ob) = q.order_by.as_mut() else {
+            return ControlFlow::Continue(());
+        };
+        let OrderByKind::Expressions(items) = &mut ob.kind else {
+            return ControlFlow::Continue(());
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items.drain(..) {
+            match sort_target(self.scope, &select.projection, &item.expr) {
+                Ok(Some(x)) => out.extend(sort_keys(&x, &item)),
+                Ok(None) => out.push(item),
+                Err(e) => return ControlFlow::Break(e),
+            }
+        }
+        *items = out;
+        ControlFlow::Continue(())
+    }
+}
+
 fn parse_expr(sql: &str) -> Expr {
     Parser::new(&GenericDialect)
         .try_with_sql(sql)
@@ -267,6 +368,12 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
     }
     // Unknown base tables (and CTE names) get no special treatment: the engine
     // rejects tables that do not exist.
+
+    // Pass 0: ORDER BY on untyped values sorts by value (before the passes
+    // below, which then rewrite the property references it introduces).
+    if let ControlFlow::Break(e) = stmts.visit(&mut SortByValue { scope: &scope }) {
+        return Err(e);
+    }
 
     // Pass 1: implicit typing and JSON-context arguments. Identifiers are not yet
     // replaced, so properties are still recognisable here.
@@ -421,11 +528,14 @@ mod tests {
 
     #[test]
     fn system_columns_and_aliases_untouched() {
+        // `f` is an alias, not a property named "f". (Ordering by an alias of a
+        // property sorts by value: see order_by_untyped_values_sorts_by_value.)
         let out =
-            rewrite("SELECT path, folder AS f, name AS n FROM documents ORDER BY n, f").unwrap();
+            rewrite("SELECT path, folder AS f, name AS n FROM documents WHERE f <> '' ORDER BY f")
+                .unwrap();
         assert_eq!(
             out,
-            "SELECT path, folder AS f, props ->> '$.\"name\"' AS n FROM documents ORDER BY n, f"
+            "SELECT path, folder AS f, props ->> '$.\"name\"' AS n FROM documents WHERE f <> '' ORDER BY f"
         );
     }
 
@@ -449,6 +559,61 @@ mod tests {
             "{out}"
         );
         assert!(rewrite("SELECT name FROM documents a, documents b").is_err());
+    }
+
+    #[test]
+    fn order_by_untyped_values_sorts_by_value() {
+        let key = |x: &str, dir: &str| {
+            format!(
+                "CASE WHEN {x} IS NULL THEN 0 WHEN as_number({x}) IS NOT NULL THEN 1 ELSE 2 END{dir}, as_number({x}){dir}, {x}{dir}"
+            )
+        };
+        let budget = "props ->> '$.\"budget\"'";
+        assert_eq!(
+            rewrite("SELECT basename FROM documents ORDER BY budget DESC, path").unwrap(),
+            format!(
+                "SELECT basename FROM documents ORDER BY {}, path",
+                key(budget, " DESC")
+            )
+        );
+        // Positions and aliases that name a property; properties.value.
+        assert_eq!(
+            rewrite("SELECT basename, budget AS b FROM documents ORDER BY 2").unwrap(),
+            format!(
+                "SELECT basename, {budget} AS b FROM documents ORDER BY {}",
+                key(budget, "")
+            )
+        );
+        assert!(
+            rewrite("SELECT budget AS b FROM documents ORDER BY b")
+                .unwrap()
+                .ends_with(&key(budget, ""))
+        );
+        assert!(
+            rewrite("SELECT p.value FROM properties AS p ORDER BY p.value")
+                .unwrap()
+                .ends_with(&key("p.value", ""))
+        );
+        // Explicit typing, system columns, other positions: untouched.
+        for sql in [
+            "SELECT path FROM documents ORDER BY as_date(due)",
+            "SELECT path FROM documents ORDER BY size DESC",
+            "SELECT path, size FROM documents ORDER BY 2",
+            "SELECT tag, count(*) AS n FROM tags GROUP BY tag ORDER BY n DESC",
+        ] {
+            assert!(!rewrite(sql).unwrap().contains("CASE WHEN"), "{sql}");
+        }
+        // Subqueries too; a UNION's ORDER BY is left alone.
+        assert!(
+            rewrite("SELECT * FROM (SELECT path FROM documents ORDER BY budget LIMIT 3)")
+                .unwrap()
+                .contains("CASE WHEN")
+        );
+        assert!(
+            !rewrite("SELECT path FROM documents UNION SELECT path FROM files ORDER BY 1")
+                .unwrap()
+                .contains("CASE WHEN")
+        );
     }
 
     #[test]

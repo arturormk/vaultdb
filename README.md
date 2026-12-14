@@ -211,8 +211,15 @@ How links are resolved:
 - Property values are stored as text, exactly as written.
 - They are converted where the query makes the meaning clear: compared with a
   number (`budget > 1000`), in `SUM`/`AVG` or in arithmetic.
-- **`ORDER BY` gives no such hint**, so it sorts the text. Write
-  `ORDER BY as_number(budget)` or `ORDER BY as_date(due)` to sort by value.
+- **`ORDER BY` sorts by value**, one value at a time, so no property ever
+  needs a declared type:
+  - missing values come first, then numbers in numeric order, then other text
+    in text order: `80, 950, 1200, TBD`;
+  - `DESC` reverses all of it;
+  - this also applies to positions and aliases that name a property, and to
+    `properties.value`;
+  - ISO dates (`2026-03-01`) already sort correctly as text;
+  - an explicit `as_number(...)` or `as_date(...)` is used as written.
 - A missing property is `NULL`.
 
 | Function | Result |
@@ -404,8 +411,6 @@ The design follows a written blueprint:
 - **Editing:**
   - Notes cannot yet be deleted or renamed through VaultDB.
   - Multi-file transactions and editing parts of a note body are not built yet.
-- **Typing:** `ORDER BY` on a property sorts its text; see
-  [Values and typing](#values-and-typing).
 - **Search:** no fuzzy (typo-tolerant) matching yet.
 - **Links:** block references (`^id`) and heading targets are stored but not
   checked. Note aliases are not used for resolution.
