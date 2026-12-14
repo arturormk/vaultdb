@@ -120,6 +120,7 @@ fn mcp_over_stdio() {
         names,
         [
             "create_note",
+            "edit_body",
             "grep",
             "query",
             "read_note",
@@ -319,6 +320,60 @@ fn mcp_over_stdio() {
     assert!(!err, "{w2}");
     assert_eq!(w2["previous_revision"], w["revision"]);
 
+    // Body edits: several in one call, against the note as read.
+    let (err, w3) = s.call(
+        "edit_body",
+        json!({"path": "Inbox/New.md", "expected_revision": w2["revision"], "edits": [
+            {"op": "append", "heading": "Replaced", "text": "- [ ] first"},
+            {"op": "replace_text", "old": "# Replaced", "new": "# Renamed"},
+            {"op": "append", "text": "\n## Notes\nend"}
+        ]}),
+    );
+    assert!(!err, "{w3}");
+    assert_eq!(
+        std::fs::read_to_string(vault.join("Inbox/New.md")).unwrap(),
+        "# Renamed\n- [ ] first\n\n## Notes\nend\n"
+    );
+    assert_eq!(
+        w3["edits"],
+        json!([
+            {"line_start": 2, "line_end": 2},
+            {"line_start": 1, "line_end": 1},
+            {"line_start": 3, "line_end": 5}
+        ])
+    );
+    assert_eq!(w3["previous_revision"], w2["revision"]);
+    let (err, w4) = s.call(
+        "edit_body",
+        json!({"path": "Inbox/New.md", "expected_revision": w3["revision"], "edits": [{"op": "set_task", "line": 2}]}),
+    );
+    assert!(!err, "{w4}");
+    let (_, q) = s.call(
+        "query",
+        json!({"sql": "SELECT status FROM tasks WHERE path = 'Inbox/New.md'"}),
+    );
+    assert_eq!(q["rows"], json!([["x"]]), "read-your-writes");
+    // A refused edit says why, and nothing is written.
+    let (err, msg) = s.call(
+        "edit_body",
+        json!({"path": "Inbox/New.md", "expected_revision": w4["revision"], "edits": [
+            {"op": "set_task", "line": 2, "done": false},
+            {"op": "append", "heading": "Nope", "text": "x"}
+        ]}),
+    );
+    let msg = msg.as_str().unwrap_or_default().to_string();
+    assert!(
+        err && msg.contains("edit 2 (append)") && msg.contains("\"Notes\" (line 4)"),
+        "{msg}"
+    );
+    let (err, msg) = s.call(
+        "edit_body",
+        json!({"path": "Inbox/New.md", "expected_revision": w4["revision"], "edits": [{"op": "set_task", "lines": 2}]}),
+    );
+    assert!(err, "unknown fields are refused: {msg}");
+    let (_, now) = s.call("read_note", json!({"path": "Inbox/New.md"}));
+    assert_eq!(now["revision"], w4["revision"]);
+
     for bad in ["../../Cargo.toml", "/etc/passwd", "", ".obsidian/app.json"] {
         let (err, _) = s.call("read_note", json!({"path": bad}));
         assert!(err, "{bad:?} should be refused");
@@ -454,6 +509,21 @@ fn http_api_mcp_and_watcher() {
     );
     assert_eq!(api("query", json!({"sql": "DROP TABLE files_t"})).0, 400);
     assert_eq!(api("read_note", json!({"wrong": 1})).0, 400);
+    let (s, e) = api(
+        "edit_body",
+        json!({"path": "Projects/Beta.md", "expected_revision": "blake3:00", "edits": [{"op": "append", "text": "x"}]}),
+    );
+    assert_eq!((s, &e["error"]["kind"]), (409, &json!("conflict")));
+    let (_, note) = api("read_note", json!({"path": "Projects/Beta.md"}));
+    let (s, e) = api(
+        "edit_body",
+        json!({"path": "Projects/Beta.md", "expected_revision": note["revision"], "edits": [{"op": "set_task", "line": 1}]}),
+    );
+    assert_eq!(
+        (s, &e["error"]["kind"]),
+        (400, &json!("bad_request")),
+        "{e}"
+    );
     assert_eq!(api("nope", json!({})).0, 404);
 
     // An external edit shows up without anyone running `vaultdb index` (36.5).

@@ -148,6 +148,8 @@ Projects/Alpha.md:11-13 § Risks
 | `vaultdb append <path> key=value [--expect REV]` | Append an item to a list property. |
 | `vaultdb remove-item <path> key POSITION [--expect REV]` | Remove a list item (positions start at 0). |
 | `vaultdb rename-prop <path> old new [--expect REV]` | Rename a property, keeping its value as written. |
+| `vaultdb task <path> LINE [--open] [--expect REV]` | Mark the task on LINE done (or open). |
+| `vaultdb edit <path> [EDITS] [--expect REV]` | Edit the body: a JSON list of edits, as the `edit_body` tool takes them, from EDITS or standard input. See [Editing note bodies](#editing-note-bodies). |
 | `vaultdb create <path> [key=value ...] [--body TEXT \| --stdin]` | Create a note. It never replaces an existing file; folders are created as needed. |
 | `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
 | `vaultdb serve [--stdio \| --port N]` | Run the [MCP server and JSON API](#the-mcp-server-and-json-api). |
@@ -342,6 +344,45 @@ bytes. `vaultdb read --format json` and the `read_note` tool return it.
 - **No silent failures.** A write is reported as done only when it is on disk
   and in the index.
 
+### Editing note bodies
+
+Changing one line of a long note should not mean sending the whole note back.
+`edit_body` (MCP and JSON API) and `vaultdb edit` take a list of edits:
+
+| Edit | Arguments | What it does |
+|---|---|---|
+| `set_task` | `line`, `done` (default true) | Ticks or unticks the task on that line. Only the character between the brackets changes. |
+| `append` | `heading` or `heading_line` (optional), `text` | Adds lines at the end of a section's own text, before its first subheading, right after its last non-blank line, so a new `- [ ]` item joins the list. Without a heading: at the end of the note. |
+| `replace_section` | `heading` or `heading_line`, `text`, `with_subsections` (default false) | Replaces the text under a heading. The heading line and the blank lines around the old text stay; so do subsections, unless `with_subsections` is true. |
+| `replace_text` | `old`, `new` | Replaces text that occurs exactly once in the body. |
+
+```sh
+vaultdb task Projects/Alpha.md 12
+vaultdb edit Projects/Alpha.md --expect "$REV" \
+  '[{"op": "append", "heading": "Tasks", "text": "- [ ] call Ana"},
+    {"op": "replace_text", "old": "draft budget", "new": "final budget"}]'
+```
+
+- **Edits refer to the note as read.** Line numbers and headings mean what they
+  meant at the revision you read, even after other edits of the same call.
+  Edits that overlap are refused. All edits are applied together, as one
+  verified write: if one cannot be made, nothing is written.
+- **Headings** match by text (`Tasks`; `## Tasks` also fixes the level), forgiving
+  case and spacing when the match is unique. Headings inside code blocks are
+  not headings. When several headings share the text, the error lists their
+  lines; pass `heading_line` to choose.
+- **The frontmatter never changes**: use property edits for it.
+- **New text follows the note's line endings** (`\r\n` stays `\r\n`), and text
+  added as lines ends with a line break.
+- **Every result is checked before it is written.** The note is parsed again,
+  and every heading, task, link and tag outside the edited text must be as
+  before. This refuses, for example, text that opens a code block (```` ``` ````)
+  without closing it, which would swallow the rest of the note, and text added
+  to a section that starts a heading at the section's level, which would split
+  it. The error says which.
+- The result lists the lines each edit wrote in the new revision, so a second
+  edit needs no second read.
+
 ## The MCP server and JSON API
 
 `vaultdb serve` gives agents and programs the same engine as the command line.
@@ -418,8 +459,9 @@ its real address and token path filled in.
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
 | `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
+| `edit_body` | write | Edit the body without rewriting the rest: `path`, `expected_revision`, `edits` (`set_task`, `append`, `replace_section`, `replace_text`; see [Editing note bodies](#editing-note-bodies)). Returns the new revision and the lines each edit wrote. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
-| `replace_note` | write | `path`, `content`, `expected_revision`. |
+| `replace_note` | write | Rewrite a whole note: `path`, `content`, `expected_revision`. |
 
 - Every change to an existing note needs the revision from `read_note`.
 - Failures come back as tool errors that say what to do next. For a conflict,
@@ -478,7 +520,7 @@ Build any of them with `cargo build --release -p <tool>`. `query-lab` and
 ```text
 crates/
   vaultdb-frontmatter/  lossless frontmatter parsing and verified edits (D1)
-  vaultdb-core/         vault scanning, revisions, note parsing, link resolution
+  vaultdb-core/         vault scanning, revisions, note parsing, link resolution, body edits
   vaultdb-index/        the SQLite index: sync, VaultDB SQL, full-text search (D2, D3, D6, D7)
   vaultdb-write/        verified writes, conflict copies, the vault lock (D4)
   vaultdb-engine/       the one API over index and writes (D8)
@@ -512,8 +554,11 @@ The design follows a written blueprint:
   checked rename, which has a small window it detects only after the fact.
 - **Editing:**
   - Notes cannot yet be deleted or renamed through VaultDB.
-  - Multi-file transactions and editing parts of a note body are not built yet.
-- **Search:** no fuzzy (typo-tolerant) matching yet.
+  - Multi-file transactions are not built yet.
+  - Body edits cover tasks, sections and exact text. Obsidian's custom task
+    statuses (`[/]`, `[-]`) are not recognized as tasks.
+- **Search:** typos are not matched; when a word matches no note, search
+  suggests close spellings from the vault instead.
 - **Links:** block references (`^id`) and heading targets are stored but not
   checked. Note aliases are not used for resolution.
 - **Server:** HTTP is for this machine only: there is no TLS, and it never

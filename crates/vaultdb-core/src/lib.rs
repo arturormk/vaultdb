@@ -2,18 +2,21 @@
 //!
 //! - [`scan`]: walk a vault and list its files with cheap metadata.
 //! - [`revision`]: content revisions (`blake3:<hex>`, D4).
+//! - [`body`]: targeted, self-checking edits of a note's body (§17).
 //! - [`links`]: resolve links against the vault's files (§14).
 //! - [`note`]: parse one Markdown note into properties (frontmatter, D1) and
 //!   structure (sections, links, tags, tasks) with line numbers (§9, §10, §14).
 //!
 //! Nothing here keeps state: the derived index lives in `vaultdb-index` (C1).
 
+pub mod body;
 pub mod links;
 pub mod markdown;
 pub mod note;
 pub mod revision;
 pub mod scan;
 
+pub use body::{Applied, BodyEdit, BodyError, LineRange, Target};
 pub use links::{Resolution, Resolver};
 pub use note::{Link, LinkKind, Note, PropRow, Section, Tag, TagSource, Task, parse_note};
 pub use revision::{file_revision, revision};

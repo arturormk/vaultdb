@@ -406,3 +406,57 @@ fn read_and_write_commands() {
     }
     std::fs::remove_dir_all(&vault).unwrap();
 }
+
+#[test]
+fn body_edit_commands() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/links-vault");
+    let vault: PathBuf =
+        std::env::temp_dir().join(format!("vaultdb-cli-body-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    copy_dir(&fixture, &vault);
+    let note = "Todo.md";
+    let o = vaultdb(&vault, &["create", note, "--body", "# Todo\n- [ ] a\n"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let w = json(&vaultdb(&vault, &["--format", "json", "task", note, "2"]));
+    assert_eq!(
+        w["edits"],
+        serde_json::json!([{"line_start": 2, "line_end": 2}])
+    );
+    let rev = w["revision"].as_str().unwrap().to_string();
+    // Edits from standard input, one object or a list.
+    let o = vaultdb_stdin(
+        &vault,
+        &["edit", note, "--expect", &rev],
+        r#"{"op": "append", "heading": "Todo", "text": "- [ ] b"}"#,
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(vault.join(note)).unwrap(),
+        "# Todo\n- [x] a\n- [ ] b\n"
+    );
+    // A stale revision is a conflict (exit 3); a bad edit is an error (exit 2).
+    let o = vaultdb(
+        &vault,
+        &[
+            "edit",
+            note,
+            "--expect",
+            &rev,
+            r#"[{"op":"set_task","line":3}]"#,
+        ],
+    );
+    assert_eq!(o.status.code(), Some(3));
+    let o = vaultdb(&vault, &["task", note, "1"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("line 1 is not a task"));
+    let o = vaultdb(&vault, &["edit", note, r#"[{"op":"sett_task","line":3}]"#]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = vaultdb(&vault, &["task", note, "2", "--open"]);
+    assert!(o.status.success());
+    assert_eq!(
+        std::fs::read_to_string(vault.join(note)).unwrap(),
+        "# Todo\n- [ ] a\n- [ ] b\n"
+    );
+    std::fs::remove_dir_all(&vault).unwrap();
+}

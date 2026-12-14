@@ -19,7 +19,8 @@ query (VaultDB SQL) for structured questions, search for words in the text, read
 read one note, read_notes for several at once; grep only as a fallback, for regular expressions or exact punctuation. To see what a folder holds, query its notes with any summary-like property \
 vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Projects' OR folder LIKE \
 'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
-file changes), create_note, replace_note. Every change to an existing note needs the \
+file changes), edit_body (tasks, sections or exact text in the body; the rest of the note is \
+kept), create_note, and replace_note only to rewrite a whole note. Every change to an existing note needs the \
 revision from read_note; a conflict means the note changed since: read it again before \
 retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
 
@@ -235,6 +236,32 @@ impl VaultMcp {
     }
 
     #[tool(
+        description = "Change part of a note's body without rewriting the rest: mark a task \
+                       done or open (set_task, by line), add lines to the end of a section \
+                       (append, by heading) or of the note, replace the text under a heading \
+                       (replace_section), or replace text that occurs exactly once \
+                       (replace_text). Several edits go in one call and are applied together; \
+                       line numbers and headings refer to the note as read. Frontmatter is \
+                       never changed (use update_properties). Needs the revision from \
+                       read_note; if the note changed since, nothing is written and the call \
+                       fails with a conflict. Returns the new revision and the lines each \
+                       edit wrote.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn edit_body(
+        &self,
+        Parameters(a): Parameters<ops::EditBodyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::EditBodyOut>, String> {
+        self.note("edit_body", &ctx, &format!("{:?}", a.path));
+        self.run("edit_body", a, ops::edit_body).await
+    }
+
+    #[tool(
         description = "Create a new note with optional frontmatter properties and body. Fails if \
                        the file exists (it is never replaced). Folders are created as needed.",
         annotations(
@@ -254,8 +281,8 @@ impl VaultMcp {
 
     #[tool(
         description = "Replace the whole content of a note. Prefer update_properties for \
-                       frontmatter changes. Needs the revision from read_note; if the note \
-                       changed since, nothing is written and the call fails with a conflict.",
+                       frontmatter changes and edit_body for changes inside the body. Needs the \
+                       revision from read_note; if the note changed since, nothing is written and the call fails with a conflict.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,

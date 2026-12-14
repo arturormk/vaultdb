@@ -5,7 +5,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use vaultdb_engine::{Error, GrepOptions, Match, Op, Vault, Written, yaml_value};
+use vaultdb_engine::{BodyEdit, Error, GrepOptions, Match, Op, Target, Vault, Written, yaml_value};
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -580,6 +580,135 @@ pub fn replace_note(v: &mut Vault, a: ReplaceArgs) -> Res<WrittenOut> {
     Ok(v.write(&a.path, &a.content, &a.expected_revision)?.into())
 }
 
+/// One change to a note's body. Line numbers and headings refer to the note
+/// as read at `expected_revision`, even after other edits of the same call.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BodyEditArg {
+    /// Replace text that occurs exactly once in the body (after the
+    /// frontmatter), copied exactly from read_note, line breaks included.
+    ReplaceText { old: String, new: String },
+    /// Mark the task on this line done (`- [x]`) or, with done false, open (`- [ ]`).
+    SetTask {
+        line: i64,
+        /// Default true.
+        done: Option<bool>,
+    },
+    /// Add lines at the end of a section's own text (before its first
+    /// subheading), or of the whole note when no heading is given. The text
+    /// goes right after the last non-blank line, so a list item joins the
+    /// list; start it with an empty line to begin a new paragraph.
+    Append {
+        /// Heading text, e.g. "Tasks" (or "## Tasks" to also fix the level).
+        heading: Option<String>,
+        /// Line of the heading, to choose among headings with the same text.
+        heading_line: Option<i64>,
+        text: String,
+    },
+    /// Replace the text under a heading; the heading line and the blank
+    /// lines around the old text stay. Subsections stay too, unless
+    /// with_subsections is true.
+    ReplaceSection {
+        heading: Option<String>,
+        heading_line: Option<i64>,
+        text: String,
+        with_subsections: Option<bool>,
+    },
+}
+
+fn line_no(n: i64, what: &str) -> Res<usize> {
+    usize::try_from(n)
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| bad(format!("{what} must be a line number (1 or more), got {n}")))
+}
+
+fn target(heading: Option<String>, line: Option<i64>) -> Res<Option<Target>> {
+    let line = line.map(|l| line_no(l, "heading_line")).transpose()?;
+    Ok((heading.is_some() || line.is_some()).then_some(Target { heading, line }))
+}
+
+impl BodyEditArg {
+    /// The engine's edit, with line numbers checked.
+    pub fn into_edit(self) -> Res<BodyEdit> {
+        Ok(match self {
+            BodyEditArg::ReplaceText { old, new } => BodyEdit::ReplaceText { old, new },
+            BodyEditArg::SetTask { line, done } => BodyEdit::SetTask {
+                line: line_no(line, "line")?,
+                done: done.unwrap_or(true),
+            },
+            BodyEditArg::Append {
+                heading,
+                heading_line,
+                text,
+            } => BodyEdit::Append {
+                target: target(heading, heading_line)?,
+                text,
+            },
+            BodyEditArg::ReplaceSection {
+                heading,
+                heading_line,
+                text,
+                with_subsections,
+            } => BodyEdit::ReplaceSection {
+                target: target(heading, heading_line)?.ok_or_else(|| {
+                    bad("replace_section needs `heading` (its text) or `heading_line`")
+                })?,
+                text,
+                with_subsections: with_subsections.unwrap_or(false),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditBodyArgs {
+    /// Vault-relative path of the note.
+    pub path: String,
+    /// The revision from read_note. Nothing is written if the note changed since.
+    pub expected_revision: String,
+    /// The changes, applied together: if one cannot be made, nothing is written.
+    pub edits: Vec<BodyEditArg>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EditedLines {
+    /// First line the edit wrote, in the new revision.
+    pub line_start: i64,
+    /// Last line it wrote (line_start - 1 when it only removed text).
+    pub line_end: i64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct EditBodyOut {
+    #[serde(flatten)]
+    pub written: WrittenOut,
+    /// Where each edit landed in the new revision, in the order given.
+    pub edits: Vec<EditedLines>,
+}
+
+pub fn edit_body(v: &mut Vault, a: EditBodyArgs) -> Res<EditBodyOut> {
+    if a.edits.is_empty() {
+        return Err(bad("nothing to do: give at least one edit"));
+    }
+    let edits = a
+        .edits
+        .into_iter()
+        .map(BodyEditArg::into_edit)
+        .collect::<Res<Vec<_>>>()?;
+    let (w, ranges) = v.edit_body(&a.path, &edits, Some(&a.expected_revision))?;
+    Ok(EditBodyOut {
+        written: w.into(),
+        edits: ranges
+            .into_iter()
+            .map(|r| EditedLines {
+                line_start: r.line_start as i64,
+                line_end: r.line_end as i64,
+            })
+            .collect(),
+    })
+}
+
 /// The JSON API: run an operation by name on JSON arguments.
 pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
     fn run<A: for<'de> Deserialize<'de>, T: Serialize>(
@@ -602,6 +731,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "read_note" => run(v, args, read_note),
         "read_notes" => run(v, args, read_notes),
         "update_properties" => run(v, args, update_properties),
+        "edit_body" => run(v, args, edit_body),
         "create_note" => run(v, args, create_note),
         "replace_note" => run(v, args, replace_note),
         _ => Err(Failure {
@@ -620,6 +750,7 @@ pub const OPERATIONS: &[&str] = &[
     "read_note",
     "read_notes",
     "update_properties",
+    "edit_body",
     "create_note",
     "replace_note",
 ];

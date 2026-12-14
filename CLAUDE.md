@@ -55,7 +55,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 - `crates/vaultdb-frontmatter/`: lossless frontmatter parsing and self-verifying
   surgical edits (spike 1).
 - `crates/vaultdb-core/`: vault scan, blake3 revisions, note parsing
-  (properties, sections, links, tags, tasks with line numbers), link resolution.
+  (properties, sections, links, tags, tasks with line numbers), link resolution,
+  self-checking body edits (`src/body.rs`).
 - `crates/vaultdb-index/`: the disposable SQLite index in `<vault>/.vaultdb/`
   (D6): incremental sync, VaultDB SQL (ported from query-lab), full-text search
   (ported from fts-lab). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
@@ -71,7 +72,7 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
   `grep`, `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
-  `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
+  `edit`, `task`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).

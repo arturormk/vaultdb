@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use vaultdb_engine::{Error, Options, Value, Vault};
+use vaultdb_engine::{BodyEdit, Error, LineRange, Options, Target, Value, Vault};
 use vaultdb_write::Op;
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -158,6 +158,105 @@ fn stale_revisions_are_conflicts() {
     let now = std::fs::read_to_string(t.0.join(note)).unwrap();
     assert_eq!(now, theirs.replace("status: theirs", "status: mine"));
     // No stray temp or conflict files.
+    assert_eq!(files(&t.0), before);
+}
+
+#[test]
+fn body_edits_are_targeted_verified_and_indexed() {
+    let (t, mut v) = vault("body");
+    let before = files(&t.0);
+    let note = "Projects/Todo.md";
+    let original =
+        "---\ntype: list # comment\n---\n# Todo\n- [ ] milk\n- [ ] eggs\n\n# Log\nday 1\n";
+    v.create(note, original).unwrap();
+    let rev = v.read(note).unwrap().revision;
+    let (w, ranges) = v
+        .edit_body(
+            note,
+            &[
+                BodyEdit::SetTask {
+                    line: 5,
+                    done: true,
+                },
+                BodyEdit::Append {
+                    target: Some(Target {
+                        heading: Some("Todo".into()),
+                        line: None,
+                    }),
+                    text: "- [ ] bread".into(),
+                },
+            ],
+            Some(&rev),
+        )
+        .unwrap();
+    assert!(w.changed);
+    assert_eq!(
+        std::fs::read_to_string(t.0.join(note)).unwrap(),
+        original
+            .replace("- [ ] milk", "- [x] milk")
+            .replace("eggs\n", "eggs\n- [ ] bread\n")
+    );
+    assert_eq!(
+        ranges,
+        [
+            LineRange {
+                line_start: 5,
+                line_end: 5
+            },
+            LineRange {
+                line_start: 7,
+                line_end: 7
+            }
+        ]
+    );
+    // Read-your-writes.
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT line, status, text FROM tasks WHERE path = 'Projects/Todo.md' ORDER BY line"
+        ),
+        json!([[5, "x", "milk"], [6, " ", "eggs"], [7, " ", "bread"]])
+    );
+
+    // The old revision is now stale: nothing is written.
+    let e = v
+        .edit_body(
+            note,
+            &[BodyEdit::SetTask {
+                line: 6,
+                done: true,
+            }],
+            Some(&rev),
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict { .. }), "{e}");
+    // A refused edit names the path and the reason, and writes nothing.
+    let e = v
+        .edit_body(
+            note,
+            &[BodyEdit::SetTask {
+                line: 4,
+                done: true,
+            }],
+            Some(&w.revision),
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Edit { .. }), "{e}");
+    assert!(e.to_string().contains("line 4 is not a task"), "{e}");
+    assert_eq!(v.read(note).unwrap().revision, w.revision);
+    // Already done: nothing written.
+    let (w2, _) = v
+        .edit_body(
+            note,
+            &[BodyEdit::SetTask {
+                line: 5,
+                done: true,
+            }],
+            Some(&w.revision),
+        )
+        .unwrap();
+    assert!(!w2.changed);
+    std::fs::remove_file(t.0.join(note)).unwrap();
     assert_eq!(files(&t.0), before);
 }
 

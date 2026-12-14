@@ -15,8 +15,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
 use vaultdb_engine::{
-    Error as EngineError, GrepOptions, Match, Op, Options, Value, Vault, Written,
+    BodyEdit, Error as EngineError, GrepOptions, LineRange, Match, Op, Options, Value, Vault,
+    Written,
 };
+use vaultdb_server::ops::BodyEditArg;
 
 #[derive(Parser)]
 #[command(
@@ -196,6 +198,30 @@ enum Cmd {
         path: String,
         from: String,
         to: String,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Edit a note's body: a JSON list of edits (as the MCP tool edit_body
+    /// takes them), from EDITS or standard input. Line numbers and headings
+    /// refer to the note as it is before the edits. Example:
+    /// '[{"op":"append","heading":"Tasks","text":"- [ ] call Ana"}]'.
+    /// Ops: replace_text {old,new}, set_task {line,done}, append
+    /// {heading?,heading_line?,text}, replace_section {heading?,heading_line?,
+    /// text,with_subsections?}.
+    Edit {
+        path: String,
+        /// The edits as JSON (one edit object, or a list). Default: standard input.
+        edits: Option<String>,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Mark the task on LINE done (or open, with --open).
+    Task {
+        path: String,
+        line: usize,
+        /// Mark it open (`[ ]`) instead.
+        #[arg(long)]
+        open: bool,
         #[command(flatten)]
         expect: Expect,
     },
@@ -691,6 +717,42 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 &vault.edit(&path, &[op], expect.expect.as_deref())?,
             )?;
         }
+        Cmd::Edit {
+            path,
+            edits,
+            expect,
+        } => {
+            let text = match edits {
+                Some(t) => t,
+                None => read_stdin()?,
+            };
+            let j: Json =
+                serde_json::from_str(&text).map_err(|e| format!("edits are not JSON: {e}"))?;
+            let list = match j {
+                Json::Array(a) => a,
+                one => vec![one],
+            };
+            let edits = list
+                .into_iter()
+                .map(|e| {
+                    serde_json::from_value::<BodyEditArg>(e)
+                        .map_err(|e| format!("invalid edit: {e}"))
+                        .and_then(|a| a.into_edit().map_err(|f| f.message))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (w, ranges) = vault.edit_body(&path, &edits, expect.expect.as_deref())?;
+            report_edit(out, cli.format, &w, &ranges)?;
+        }
+        Cmd::Task {
+            path,
+            line,
+            open,
+            expect,
+        } => {
+            let edit = BodyEdit::SetTask { line, done: !open };
+            let (w, ranges) = vault.edit_body(&path, &[edit], expect.expect.as_deref())?;
+            report_edit(out, cli.format, &w, &ranges)?;
+        }
         Cmd::Write { path, expect } => {
             let content = read_stdin()?;
             report_write(out, cli.format, &vault.write(&path, &content, &expect)?)?;
@@ -699,7 +761,28 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn report_write(out: &mut impl Write, format: Format, w: &Written) -> std::io::Result<()> {
+fn report_edit(
+    out: &mut impl Write,
+    format: Format,
+    w: &Written,
+    ranges: &[LineRange],
+) -> std::io::Result<()> {
+    if format == Format::Json {
+        warn_write(w);
+        let edits: Vec<Json> = ranges
+            .iter()
+            .map(|r| json!({ "line_start": r.line_start, "line_end": r.line_end }))
+            .collect();
+        let v = json!({ "path": w.path, "revision": w.revision, "previous": w.previous,
+                        "changed": w.changed, "preserved": w.preserved, "edits": edits });
+        writeln!(out, "{v}")
+    } else {
+        report_write(out, format, w)
+    }
+}
+
+/// What a write's caller should know besides its result, on stderr.
+fn warn_write(w: &Written) {
     if let Some(p) = &w.preserved {
         eprintln!(
             "warning: another program wrote to {} while it was being replaced; that version is kept in {}",
@@ -716,6 +799,10 @@ fn report_write(out: &mut impl Write, format: Format, w: &Written) -> std::io::R
             safe(e)
         );
     }
+}
+
+fn report_write(out: &mut impl Write, format: Format, w: &Written) -> std::io::Result<()> {
+    warn_write(w);
     if format == Format::Json {
         let v = json!({ "path": w.path, "revision": w.revision, "previous": w.previous,
                         "changed": w.changed, "preserved": w.preserved });

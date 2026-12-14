@@ -43,6 +43,9 @@ pub struct Section {
     /// Inclusive line range, heading included.
     pub line_start: usize,
     pub line_end: usize,
+    /// Last line of the heading itself (a setext heading spans two lines);
+    /// `line_start - 1` for the text before the first heading.
+    pub heading_end: usize,
     /// Markdown text of the section without its heading line(s).
     pub text: String,
 }
@@ -343,6 +346,7 @@ pub fn structure(content: &str, body_start: usize, lines: &Lines) -> Structure {
             level: 0,
             line_start: first,
             line_end: pre_end,
+            heading_end: first - 1,
             text: pre,
         });
     }
@@ -353,6 +357,7 @@ pub fn structure(content: &str, body_start: usize, lines: &Lines) -> Structure {
             level: *level,
             line_start: *start,
             line_end: end,
+            heading_end: *head_last,
             text: text_of(head_last + 1, end),
         });
     }

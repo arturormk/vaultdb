@@ -19,6 +19,7 @@ use serde_json::Value as Json;
 use vaultdb_index::{Index, Info, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
 
+pub use vaultdb_core::body::{BodyEdit, LineRange, Target};
 pub use vaultdb_index::{Group, Hit, Match, Options, SearchResult};
 pub use vaultdb_write::{Op, Value, yaml_value};
 
@@ -286,6 +287,39 @@ impl Vault {
     /// `expected`, the note must be at that revision; without, the edits apply
     /// to the content just read.
     pub fn edit(&mut self, rel: &str, ops: &[Op], expected: Option<&str>) -> Result<Written> {
+        self.modify(rel, expected, |text| {
+            vaultdb_write::edit_all(text, ops)
+                .map(|t| (t, ()))
+                .map_err(|e| e.to_string())
+        })
+        .map(|(w, ())| w)
+    }
+
+    /// Edit a note's body (§17): tasks, sections, exact text. Every edit
+    /// addresses the note as it is at `expected`; the result is checked before
+    /// it is written (see [`vaultdb_core::body`]). Returns the lines each edit
+    /// wrote in the new revision.
+    pub fn edit_body(
+        &mut self,
+        rel: &str,
+        edits: &[BodyEdit],
+        expected: Option<&str>,
+    ) -> Result<(Written, Vec<LineRange>)> {
+        self.modify(rel, expected, |text| {
+            vaultdb_core::body::apply(text, edits)
+                .map(|a| (a.content, a.ranges))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Read a note under the vault lock, check its revision, transform it, and
+    /// replace it verified (D4). A transform that changes nothing writes nothing.
+    fn modify<T>(
+        &mut self,
+        rel: &str,
+        expected: Option<&str>,
+        f: impl FnOnce(&str) -> std::result::Result<(String, T), String>,
+    ) -> Result<(Written, T)> {
         let full = self.resolve(rel, true)?;
         let _lock = self.lock()?;
         let (bytes, current) = vaultdb_write::fsx::read_rev(&full)
@@ -302,12 +336,12 @@ impl Vault {
             });
         }
         let text = String::from_utf8(bytes).map_err(|_| Error::NotText(rel.to_string()))?;
-        let new = vaultdb_write::edit_all(&text, ops).map_err(|e| Error::Edit {
+        let (new, extra) = f(&text).map_err(|reason| Error::Edit {
             path: rel.into(),
-            reason: e.to_string(),
+            reason,
         })?;
         if new == text {
-            return Ok(Written {
+            let w = Written {
                 path: rel.into(),
                 revision: current.clone(),
                 previous: Some(current),
@@ -315,9 +349,11 @@ impl Vault {
                 preserved: None,
                 fallback: false,
                 index_warning: None,
-            });
+            };
+            return Ok((w, extra));
         }
-        self.replace_verified(rel, &full, &current, new.as_bytes())
+        let w = self.replace_verified(rel, &full, &current, new.as_bytes())?;
+        Ok((w, extra))
     }
 
     /// Replace a whole file. The caller must say which revision it replaces.
