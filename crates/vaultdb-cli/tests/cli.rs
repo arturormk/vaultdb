@@ -473,3 +473,62 @@ fn body_edit_commands() {
     );
     std::fs::remove_dir_all(&vault).unwrap();
 }
+
+#[test]
+fn move_and_delete_commands() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/links-vault");
+    let vault: PathBuf =
+        std::env::temp_dir().join(format!("vaultdb-cli-mv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vault);
+    copy_dir(&fixture, &vault);
+    let o = vaultdb(&vault, &["mv", "People/Ana.md", "Team/"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.starts_with("moved People/Ana.md -> Team/Ana.md "),
+        "{out}"
+    );
+    // [[Ana]] still finds the note by name: nothing else had to change.
+    assert_eq!(out.lines().count(), 1, "{out}");
+
+    let m = json(&vaultdb(
+        &vault,
+        &["--format", "json", "mv", "Team/Ana.md", "Team/Ana Lopez.md"],
+    ));
+    assert_eq!(m["updated_notes"][0]["path"], "Home.md");
+    assert_eq!(
+        m["updated_notes"][0]["links"][0],
+        serde_json::json!({"line": 4, "old": "\"[[Ana]]\"", "new": "\"[[Ana Lopez]]\""})
+    );
+    // Stale revision: exit 3. Occupied target: exit 2. Nothing moved.
+    let o = vaultdb(
+        &vault,
+        &["mv", "Home.md", "Start.md", "--expect", "blake3:0"],
+    );
+    assert_eq!(o.status.code(), Some(3));
+    let o = vaultdb(&vault, &["mv", "Home.md", "Projects/Beta.md"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(vault.join("Home.md").exists());
+
+    let o = vaultdb(&vault, &["rm", "Projects/Beta.md"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains("moved Projects/Beta.md to .trash/Projects/Beta.md"),
+        "{out}"
+    );
+    assert!(
+        out.contains("still linked from (those links now point nowhere): Home.md"),
+        "{out}"
+    );
+    let o = vaultdb(&vault, &["rm", "--permanent", ".trash/Projects/Beta.md"]);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "the trash is not part of the vault"
+    );
+    let o = vaultdb(&vault, &["rm", "--permanent", "Archive/Plan.md"]);
+    assert!(o.status.success());
+    assert!(!vault.join("Archive/Plan.md").exists());
+    std::fs::remove_dir_all(&vault).unwrap();
+}

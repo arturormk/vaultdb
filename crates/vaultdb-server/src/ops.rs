@@ -5,7 +5,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
-use vaultdb_engine::{BodyEdit, Error, GrepOptions, Match, Op, Target, Vault, Written, yaml_value};
+use vaultdb_engine::{
+    BodyEdit, Deleted, Error, GrepOptions, Match, MoveOptions, Moved, Op, Target, Vault, Written,
+    yaml_value,
+};
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -44,7 +47,8 @@ impl From<Error> for Failure {
             | Error::Edit { .. }
             | Error::AlreadyExists(_) => Kind::BadRequest,
             Error::NotFound(_) => Kind::NotFound,
-            Error::Conflict { .. } => Kind::Conflict,
+            Error::LinksNotUpdated { .. } | Error::Refused(_) => Kind::BadRequest,
+            Error::Conflict { .. } | Error::Interrupted(_) => Kind::Conflict,
             Error::Busy(_) => Kind::Busy,
             Error::Index(vaultdb_index::Error::Query(_) | vaultdb_index::Error::Search(_)) => {
                 Kind::BadRequest
@@ -52,7 +56,7 @@ impl From<Error> for Failure {
             Error::Io { .. } | Error::Index(_) => Kind::Internal,
         };
         let mut message = e.to_string();
-        if kind == Kind::Conflict {
+        if matches!(e, Error::Conflict { .. }) {
             message.push_str(
                 ". Read the note again, check what changed, and retry with its current revision.",
             );
@@ -750,6 +754,157 @@ pub fn edit_body(v: &mut Vault, a: EditBodyArgs) -> Res<EditBodyOut> {
     })
 }
 
+// ---------------------------------------------------------------- moves and deletes
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct MoveArgs {
+    /// Vault-relative path of the note (or attachment) to move or rename.
+    pub path: String,
+    /// Its new path, with the same extension; or a folder ending in "/" to
+    /// keep the name. Folders are created as needed.
+    pub new_path: String,
+    /// The revision from read_note, to move only if the note did not change
+    /// since. Optional: the links are checked either way.
+    pub expected_revision: Option<String>,
+    /// Move even if some links to it cannot be rewritten exactly (they will
+    /// point nowhere). Without it such a move is refused and lists them.
+    pub allow_unfixed_links: Option<bool>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LinkChangeOut {
+    pub line: i64,
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UpdatedNoteOut {
+    /// The note's path now.
+    pub path: String,
+    /// Its revision now.
+    pub revision: String,
+    pub links: Vec<LinkChangeOut>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MentionOut {
+    pub path: String,
+    pub line: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MoveOut {
+    pub path: String,
+    pub new_path: String,
+    /// The moved note's revision at its new path.
+    pub revision: String,
+    /// Notes whose links were rewritten to the new path, the moved note included.
+    pub updated_notes: Vec<UpdatedNoteOut>,
+    /// Links left pointing nowhere (only with allow_unfixed_links).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfixed_links: Vec<String>,
+    /// Lines that still name the old note in plain text, HTML or plugin
+    /// syntax: not links, so not changed. Check them; edit with edit_body.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_mentions: Vec<MentionOut>,
+    pub warning: Option<String>,
+}
+
+pub fn move_note(v: &mut Vault, a: MoveArgs) -> Res<MoveOut> {
+    let opts = MoveOptions {
+        allow_unfixed_links: a.allow_unfixed_links.unwrap_or(false),
+        ..MoveOptions::default()
+    };
+    let m = v.move_path(&a.path, &a.new_path, a.expected_revision.as_deref(), &opts)?;
+    Ok(m.into())
+}
+
+impl From<Moved> for MoveOut {
+    fn from(m: Moved) -> Self {
+        MoveOut {
+            path: m.from,
+            new_path: m.to,
+            revision: m.revision,
+            updated_notes: m
+                .updated
+                .into_iter()
+                .map(|u| UpdatedNoteOut {
+                    path: u.path,
+                    revision: u.revision,
+                    links: u
+                        .changes
+                        .into_iter()
+                        .map(|c| LinkChangeOut {
+                            line: c.line as i64,
+                            old: c.old,
+                            new: c.new,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            unfixed_links: m.unfixed,
+            other_mentions: m
+                .mentions
+                .into_iter()
+                .map(|x| MentionOut {
+                    path: x.path,
+                    line: x.line as i64,
+                    text: x.text,
+                })
+                .collect(),
+            warning: m
+                .index_warning
+                .map(|e| format!("moved, but the index was not refreshed: {e}")),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteArgs {
+    /// Vault-relative path of the note (or attachment) to delete.
+    pub path: String,
+    /// The revision from read_note, to delete only if the note did not
+    /// change since.
+    pub expected_revision: Option<String>,
+    /// Delete for good instead of moving it to the vault's .trash folder.
+    /// Only when the user asks for it.
+    pub permanent: Option<bool>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeleteOut {
+    pub path: String,
+    /// Where the file is now (null when deleted permanently).
+    pub trash_path: Option<String>,
+    /// Notes that still link to it: those links now point nowhere.
+    pub linked_from: Vec<String>,
+    pub warning: Option<String>,
+}
+
+pub fn delete_note(v: &mut Vault, a: DeleteArgs) -> Res<DeleteOut> {
+    let d = v.delete_path(
+        &a.path,
+        a.expected_revision.as_deref(),
+        a.permanent.unwrap_or(false),
+    )?;
+    Ok(d.into())
+}
+
+impl From<Deleted> for DeleteOut {
+    fn from(d: Deleted) -> Self {
+        DeleteOut {
+            path: d.path,
+            trash_path: d.trash,
+            linked_from: d.linked_from,
+            warning: d
+                .index_warning
+                .map(|e| format!("deleted, but the index was not refreshed: {e}")),
+        }
+    }
+}
+
 /// The JSON API: run an operation by name on JSON arguments.
 pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
     fn run<A: for<'de> Deserialize<'de>, T: Serialize>(
@@ -775,6 +930,8 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "edit_body" => run(v, args, edit_body),
         "create_note" => run(v, args, create_note),
         "replace_note" => run(v, args, replace_note),
+        "move_note" => run(v, args, move_note),
+        "delete_note" => run(v, args, delete_note),
         _ => Err(Failure {
             kind: Kind::NotFound,
             message: format!("no such operation: {op:?}"),
@@ -794,4 +951,6 @@ pub const OPERATIONS: &[&str] = &[
     "edit_body",
     "create_note",
     "replace_note",
+    "move_note",
+    "delete_note",
 ];

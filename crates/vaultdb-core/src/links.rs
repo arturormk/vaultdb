@@ -165,6 +165,7 @@ mod tests {
             subpath: None,
             display: None,
             external: false,
+            span: 0..0,
         }
     }
 

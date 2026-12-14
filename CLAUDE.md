@@ -56,23 +56,26 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   surgical edits (spike 1).
 - `crates/vaultdb-core/`: vault scan, blake3 revisions, note parsing
   (properties, sections, links, tags, tasks with line numbers), link resolution,
-  self-checking body edits (`src/body.rs`).
+  self-checking body edits (`src/body.rs`), link rewriting for moves
+  (`src/relink.rs`).
 - `crates/vaultdb-index/`: the disposable SQLite index in `<vault>/.vaultdb/`
   (D6): incremental sync, VaultDB SQL (ported from query-lab), full-text search
   (ported from fts-lab). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
   and must match the views in `src/schema.rs`; bump `schema::VERSION` when
   either changes.
 - `crates/vaultdb-write/`: verified single-file writes (D4 verify-exchange),
-  no-replace creation, conflict copies, the vault write lock.
+  no-replace creation, conflict copies, the vault write lock, multi-file
+  transactions with crash recovery (`src/txn.rs`, spike 4).
 - `crates/vaultdb-engine/`: the one API over index and writes that every
-  interface uses (C19, D8); path checks for writes live here.
+  interface uses (C19, D8); path checks for writes live here; moves and
+  deletes in `src/relocate.rs`.
 - `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
   JSON API (`POST /api/<operation>`), both over `src/ops.rs`; the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
   `grep`, `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
-  `edit`, `task`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
+  `edit`, `task`, `mv`, `rm`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).

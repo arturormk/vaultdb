@@ -152,6 +152,8 @@ Projects/Alpha.md:11-13 § Risks
 | `vaultdb edit <path> [EDITS] [--expect REV]` | Edit the body: a JSON list of edits, as the `edit_body` tool takes them, from EDITS or standard input. See [Editing note bodies](#editing-note-bodies). |
 | `vaultdb create <path> [key=value ...] [--body TEXT \| --stdin]` | Create a note. It never replaces an existing file; folders are created as needed. |
 | `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
+| `vaultdb mv <path> <new path or folder/> [--expect REV] [--allow-unfixed-links]` | Move or rename a note or attachment and update every link to it. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
+| `vaultdb rm <path> [--permanent] [--expect REV]` | Delete a file into the vault's `.trash/` folder (or for good). |
 | `vaultdb serve [--stdio \| --port N]` | Run the [MCP server and JSON API](#the-mcp-server-and-json-api). |
 
 Values are JSON when they parse as JSON (`5`, `true`, `null`, `["a","b"]`) and
@@ -388,6 +390,45 @@ vaultdb edit Projects/Alpha.md --expect "$REV" \
   carries a `hints` entry naming `set_task` or `append` (the CLI prints it on
   stderr). Likewise a `grep` for plain words gets a `hint` to use `search`.
 
+### Moving, renaming and deleting
+
+`move_note` (MCP and JSON API) and `vaultdb mv` move or rename a note, or an
+attachment, and update every link to it in the same change:
+
+- **Every link the parsers read** is updated: wikilinks, embeds, Markdown
+  links and links in properties. Each keeps its form, heading or block,
+  display text and encoding. A wikilink gets the shortest target that still
+  points to the note alone (`[[New name]]`, or `[[Folder/New name]]` when the
+  name exists twice); one written as a full vault path stays a full path.
+  Markdown links get the path relative to their note (one written as a bare
+  file name stays a bare name while it is unique). The moved note's own
+  relative links are adjusted too.
+- **Only what must change, changes.** A link that still reaches the note as
+  written (moving a note whose name is unique keeps `[[Name]]` working) is
+  left alone. A new name that would make another link ambiguous gets that
+  link a folder.
+- **Every rewrite is checked** by parsing the note again: the link must reach
+  the moved note, and everything else in the note must parse as before. A link
+  that cannot be rewritten exactly (one written with escapes in a quoted
+  property, or a reference-style Markdown link) stops the move: nothing
+  changes, and the error lists each such link with its file and line. Fix
+  those links first, or pass `allow_unfixed_links` (`--allow-unfixed-links`)
+  to move anyway.
+- **Mentions that are not links are reported, not changed:** the result's
+  `other_mentions` lists lines that still name the old note in plain text,
+  HTML or plugin syntax (a Dataview `FROM "Projects/Old"`, say).
+- **All or nothing.** The moved file and every rewritten note change in one
+  journaled transaction (spike 4). Each file is swapped in only if it is still
+  at the revision that was read; on any conflict every file is put back. If
+  VaultDB stops in the middle, the next VaultDB process to open or write the
+  vault finishes or undoes the change from what is on disk.
+
+`delete_note` and `vaultdb rm` move the file to the vault's `.trash/` folder
+(Obsidian's own trash), keeping its folder path there (`.trash/Projects/Old.md`,
+then `Old 1.md`, ...). `permanent` (`--permanent`) deletes it for good. Links to
+a deleted note are not changed; the result lists the notes that still link to
+it.
+
 ## The MCP server and JSON API
 
 `vaultdb serve` gives agents and programs the same engine as the command line.
@@ -466,6 +507,8 @@ its real address and token path filled in.
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `edit_body` | write | Edit the body without rewriting the rest: `path`, `expected_revision`, `edits` (`set_task`, `append`, `replace_section`, `replace_text`; see [Editing note bodies](#editing-note-bodies)). Returns the new revision and the lines each edit wrote. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
+| `move_note` | write | Move or rename a note or attachment and update every link to it: `path`, `new_path` (same extension, or a folder ending in `/`), optional `expected_revision` and `allow_unfixed_links`. Returns the notes whose links changed and `other_mentions` of the old name. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
+| `delete_note` | write | Move a file to the vault's `.trash/` (or `permanent: true`): `path`, optional `expected_revision`. Returns the notes that still link to it. |
 | `replace_note` | write | Rewrite a whole note: `path`, `content`, `expected_revision`. |
 
 - Every change to an existing note needs the revision from `read_note`.
@@ -558,8 +601,13 @@ The design follows a written blueprint:
   `renameat2`. Elsewhere, and on network filesystems, VaultDB falls back to a
   checked rename, which has a small window it detects only after the fact.
 - **Editing:**
-  - Notes cannot yet be deleted or renamed through VaultDB.
-  - Multi-file transactions are not built yet.
+  - Folders cannot be moved or renamed as a whole yet: move their notes.
+  - Moves update the links the parsers read. Mentions in HTML, plugin syntax
+    or plain text are reported, not changed. Notes renamed outside VaultDB (in
+    a file manager, or by `git mv`) get no link updates; Obsidian, likewise,
+    updates links only for renames made inside Obsidian.
+  - A move that rewrites links in other notes needs `renameat2` (Linux, local
+    filesystems); elsewhere it is refused and nothing changes.
   - Body edits cover tasks, sections and exact text. Obsidian's custom task
     statuses (`[/]`, `[-]`) are not recognized as tasks.
 - **Search:** typos are not matched; when a word matches no note, search

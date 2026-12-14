@@ -120,8 +120,10 @@ fn mcp_over_stdio() {
         names,
         [
             "create_note",
+            "delete_note",
             "edit_body",
             "grep",
+            "move_note",
             "query",
             "read_note",
             "read_notes",
@@ -399,6 +401,31 @@ fn mcp_over_stdio() {
         hint.contains("set_task") && hint.contains("\"first\""),
         "{w5}"
     );
+
+    // Moves update links and report plain mentions; deletes go to the trash.
+    let (err, m) = s.call(
+        "move_note",
+        json!({"path": "Projects/Alpha.md", "new_path": "Projects/Alpha Prime.md"}),
+    );
+    assert!(!err, "{m}");
+    assert_eq!(m["new_path"], "Projects/Alpha Prime.md");
+    assert_eq!(m["updated_notes"].as_array().unwrap().len(), 4, "{m}");
+    assert!(m.get("unfixed_links").is_none(), "{m}");
+    assert_eq!(m["other_mentions"][1]["text"], "# Alpha", "{m}");
+    let (_, q) = s.call(
+        "query",
+        json!({"sql": "SELECT count(*) FROM links WHERE resolved = 'Projects/Alpha Prime.md'"}),
+    );
+    assert_eq!(q["rows"], json!([[5]]), "read-your-writes");
+    let (err, m) = s.call(
+        "move_note",
+        json!({"path": "Projects/Beta.md", "new_path": "Archive/", "expected_revision": "blake3:0"}),
+    );
+    assert!(err && m.as_str().unwrap().contains("conflict"), "{m}");
+    let (err, d) = s.call("delete_note", json!({"path": "Projects/Beta.md"}));
+    assert!(!err, "{d}");
+    assert_eq!(d["trash_path"], ".trash/Projects/Beta.md");
+    assert_eq!(d["linked_from"], json!(["Home.md"]));
 
     for bad in ["../../Cargo.toml", "/etc/passwd", "", ".obsidian/app.json"] {
         let (err, _) = s.call("read_note", json!({"path": bad}));

@@ -25,7 +25,9 @@ vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Proje
 'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
 file changes), edit_body (set_task to tick a task by its text, append to add lines under a \
 heading, replace_section, and replace_text only as a last resort; the rest of the note is \
-kept), create_note, and replace_note only to rewrite a whole note. Every change to an existing note needs the \
+kept), create_note, move_note to move or rename (every link to the note is updated; never \
+copy and delete instead), delete_note (to the vault's trash), and replace_note only to \
+rewrite a whole note. Every change to an existing note needs the \
 revision from read_note; a conflict means the note changed since: read it again before \
 retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
 
@@ -303,6 +305,55 @@ impl VaultMcp {
     ) -> Result<Json<ops::WrittenOut>, String> {
         self.note("replace_note", &ctx, &format!("{:?}", a.path));
         self.run("replace_note", a, ops::replace_note).await
+    }
+
+    #[tool(
+        description = "Move or rename a note (or an attachment) and update every link to it \
+                       in the vault, in one change: wikilinks, Markdown links and links in \
+                       properties keep their form, heading and display text. Use this \
+                       instead of creating a copy and deleting the original. new_path keeps \
+                       the extension; a folder ending in \"/\" keeps the name. If a link \
+                       cannot be rewritten exactly, nothing is moved and the call lists \
+                       those links. Returns the notes whose links changed, and \
+                       other_mentions: lines that name the old note in plain text, which \
+                       are not links and were not changed.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    async fn move_note(
+        &self,
+        Parameters(a): Parameters<ops::MoveArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::MoveOut>, String> {
+        self.note(
+            "move_note",
+            &ctx,
+            &format!("{:?} -> {:?}", a.path, a.new_path),
+        );
+        self.run("move_note", a, ops::move_note).await
+    }
+
+    #[tool(
+        description = "Delete a note (or an attachment) by moving it to the vault's .trash \
+                       folder, where Obsidian can restore it. permanent: true deletes it for \
+                       good; use that only when the user asks. Links to it are not changed: \
+                       the result lists the notes that still link to it.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn delete_note(
+        &self,
+        Parameters(a): Parameters<ops::DeleteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::DeleteOut>, String> {
+        self.note("delete_note", &ctx, &format!("{:?}", a.path));
+        self.run("delete_note", a, ops::delete_note).await
     }
 }
 

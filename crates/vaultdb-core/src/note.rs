@@ -5,6 +5,8 @@
 //! parsed is still a document (`fm_status = "error"`) with no properties (C27:
 //! nothing makes a document inaccessible).
 
+use std::ops::Range;
+
 use serde_json::{Map, Value as Json};
 use vaultdb_frontmatter::{Kind, Node, Style, Typed};
 
@@ -92,10 +94,27 @@ fn strings(j: &Json, out: &mut Vec<String>) {
 }
 
 /// Parse a note. `content` is the file's text.
+/// Text values in a frontmatter value, with their byte ranges (what
+/// [`strings`] reads from the JSON form).
+fn scalars(n: &Node, out: &mut Vec<(String, Range<usize>)>) {
+    match &n.kind {
+        Kind::Scalar(sc) => {
+            if to_json(n).is_string() {
+                out.push((sc.value.clone(), n.start..n.end));
+            }
+        }
+        Kind::Seq { items, .. } => items.iter().for_each(|x| scalars(x, out)),
+        Kind::Map { entries, .. } => entries.iter().for_each(|e| scalars(&e.value, out)),
+        Kind::Alias(_) => {}
+    }
+}
+
 pub fn parse_note(content: &str) -> Note {
     let lines = Lines::new(content);
     let mut props = Map::new();
-    let mut key_lines: Vec<(String, usize)> = Vec::new();
+    // Per key: its line and the text values under it with their byte ranges.
+    type KeyLine = (String, usize, Vec<(String, Range<usize>)>);
+    let mut key_lines: Vec<KeyLine> = Vec::new();
     let (fm_status, fm_error, body_start) = match vaultdb_frontmatter::parse(content) {
         Ok(p) => {
             let body_start = p.split.close.as_ref().map_or(p.split.bom, |c| c.end);
@@ -103,7 +122,9 @@ pub fn parse_note(content: &str) -> Note {
                 Some(fm) => {
                     for e in &fm.entries {
                         props.insert(e.key.clone(), to_json(&e.value));
-                        key_lines.push((e.key.clone(), lines.line_of(e.key_range.start)));
+                        let mut vals = Vec::new();
+                        scalars(&e.value, &mut vals);
+                        key_lines.push((e.key.clone(), lines.line_of(e.key_range.start), vals));
                     }
                     ("ok", None, body_start)
                 }
@@ -147,10 +168,8 @@ pub fn parse_note(content: &str) -> Note {
     let mut s = structure(content, body_start, &lines);
 
     // Links and tags from properties.
-    for (key, line) in &key_lines {
-        let mut vals = Vec::new();
-        strings(&props[key], &mut vals);
-        for v in &vals {
+    for (key, line, scalars) in &key_lines {
+        for (v, range) in scalars {
             for (target, subpath, display) in wikilinks_in(v) {
                 s.links.push(Link {
                     line: *line,
@@ -160,9 +179,12 @@ pub fn parse_note(content: &str) -> Note {
                     subpath,
                     display,
                     external: false,
+                    span: range.clone(),
                 });
             }
         }
+        let mut vals = Vec::new();
+        strings(&props[key], &mut vals);
         if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
             for v in &vals {
                 for t in v

@@ -15,10 +15,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
 use vaultdb_engine::{
-    BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, Op, Options, Value, Vault,
-    Written,
+    BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, MoveOptions, Op, Options,
+    Value, Vault, Written,
 };
-use vaultdb_server::ops::BodyEditArg;
+use vaultdb_server::ops::{BodyEditArg, DeleteOut, MoveOut};
 
 #[derive(Parser)]
 #[command(
@@ -226,6 +226,29 @@ enum Cmd {
         #[command(flatten)]
         expect: Expect,
     },
+    /// Move or rename a note or attachment and update every link to it.
+    /// TO may be a folder ending in `/` (the name is kept).
+    Mv {
+        from: String,
+        to: String,
+        /// Move even if some links cannot be rewritten exactly (they break).
+        #[arg(long)]
+        allow_unfixed_links: bool,
+        /// Do not touch links (they may break).
+        #[arg(long, conflicts_with = "allow_unfixed_links")]
+        no_links: bool,
+        #[command(flatten)]
+        expect: Expect,
+    },
+    /// Delete a file into the vault's `.trash/` folder (or for good).
+    Rm {
+        path: String,
+        /// Delete for good instead of moving it to `.trash/`.
+        #[arg(long)]
+        permanent: bool,
+        #[command(flatten)]
+        expect: Expect,
+    },
     /// Replace a whole file with standard input.
     Write {
         path: String,
@@ -280,10 +303,14 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("vaultdb: {}", safe(&e.to_string()));
-            let conflict = e
-                .downcast_ref::<EngineError>()
-                .is_some_and(|e| matches!(e, EngineError::Conflict { .. }));
+            let msg: Vec<String> = e.to_string().lines().map(safe).collect();
+            eprintln!("vaultdb: {}", msg.join("\n  "));
+            let conflict = e.downcast_ref::<EngineError>().is_some_and(|e| {
+                matches!(
+                    e,
+                    EngineError::Conflict { .. } | EngineError::Interrupted(_)
+                )
+            });
             ExitCode::from(if conflict { 3 } else { 2 })
         }
     }
@@ -619,7 +646,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("vaultdb: {}", safe(&e.to_string()));
+                        let msg: Vec<String> = e.to_string().lines().map(safe).collect();
+                        eprintln!("vaultdb: {}", msg.join("\n  "));
                         errors.push(json!({ "path": path, "message": e.to_string() }));
                     }
                 }
@@ -761,6 +789,84 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             };
             let (w, report) = vault.edit_body(&path, &[edit], expect.expect.as_deref())?;
             report_edit(out, cli.format, &w, &report)?;
+        }
+        Cmd::Mv {
+            from,
+            to,
+            allow_unfixed_links,
+            no_links,
+            expect,
+        } => {
+            let opts = MoveOptions {
+                update_links: !no_links,
+                allow_unfixed_links,
+            };
+            let m = MoveOut::from(vault.move_path(&from, &to, expect.expect.as_deref(), &opts)?);
+            if let Some(w) = &m.warning {
+                eprintln!("warning: {}", safe(w));
+            }
+            for u in &m.unfixed_links {
+                eprintln!("warning: link not updated, now points nowhere: {}", safe(u));
+            }
+            if cli.format == Format::Json {
+                writeln!(out, "{}", serde_json::to_string(&m)?)?;
+            } else {
+                writeln!(
+                    out,
+                    "moved {} -> {} {}",
+                    safe(&m.path),
+                    safe(&m.new_path),
+                    m.revision
+                )?;
+                for n in &m.updated_notes {
+                    for l in &n.links {
+                        writeln!(
+                            out,
+                            "  {}:{}: {} -> {}",
+                            safe(&n.path),
+                            l.line,
+                            safe(&l.old),
+                            safe(&l.new)
+                        )?;
+                    }
+                }
+                if !m.other_mentions.is_empty() {
+                    writeln!(out, "other mentions of the old name (not changed):")?;
+                    for x in &m.other_mentions {
+                        writeln!(out, "  {}:{}: {}", safe(&x.path), x.line, safe(&x.text))?;
+                    }
+                }
+            }
+        }
+        Cmd::Rm {
+            path,
+            permanent,
+            expect,
+        } => {
+            let d =
+                DeleteOut::from(vault.delete_path(&path, expect.expect.as_deref(), permanent)?);
+            if let Some(w) = &d.warning {
+                eprintln!("warning: {}", safe(w));
+            }
+            if cli.format == Format::Json {
+                writeln!(out, "{}", serde_json::to_string(&d)?)?;
+            } else {
+                match &d.trash_path {
+                    Some(t) => writeln!(out, "moved {} to {}", safe(&d.path), safe(t))?,
+                    None => writeln!(out, "deleted {}", safe(&d.path))?,
+                }
+                if !d.linked_from.is_empty() {
+                    writeln!(
+                        out,
+                        "still linked from (those links now point nowhere): {}",
+                        d.linked_from
+                            .iter()
+                            .map(|p| safe(p))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )?;
+                }
+            }
         }
         Cmd::Write { path, expect } => {
             let content = read_stdin()?;

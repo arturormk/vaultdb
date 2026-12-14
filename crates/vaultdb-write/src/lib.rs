@@ -6,11 +6,12 @@
 //! - [`VaultLock`]: serializes VaultDB's own writers (`flock` on
 //!   `.vaultdb/locks/write.lock`). External programs do not take it; the
 //!   revision checks are what protect against them.
+//! - [`txn`]: multi-file transactions with a journal and crash recovery
+//!   (spike 4): renames, moves and deletes that update links elsewhere.
 //! - [`yaml_value`]: JSON value → frontmatter value for property edits.
-//!
-//! Multi-file transactions (journal and recovery, spike 4) come later.
 
 pub mod fsx;
+pub mod txn;
 pub mod verified;
 
 pub use vaultdb_frontmatter::{Op, Value, edit_all};

@@ -686,6 +686,7 @@ fn resolve_links(tx: &Connection, resolver: &Resolver, fresh: &HashSet<String>) 
             subpath,
             display: None,
             external,
+            span: 0..0,
         };
         let res = resolver.resolve(&path, &link);
         up.execute(params![id, res.path(), res.status()])?;

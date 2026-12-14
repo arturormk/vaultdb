@@ -1,0 +1,1137 @@
+//! Multi-file transactions with crash recovery (spike 4, §20, §33.6).
+//!
+//! A transaction is a list of [`Op`]s that is applied completely or not at
+//! all, as far as VaultDB's own clients can tell. Layout:
+//!
+//! ```text
+//! .vaultdb/transactions/<id>.journal   JSON lines: plan, "prepared", "committed"
+//! <dir>/.vaultdb-<id>-<i>.tmp          temp beside each written file (same
+//!                                      directory, so same filesystem): the new
+//!                                      content before the swap, the old after
+//! ```
+//!
+//! Commit (the caller holds the [`VaultLock`]): check every expected revision
+//! → journal the plan → create missing folders, write and fsync the temps →
+//! "prepared" → apply each op (writes by `RENAME_EXCHANGE` with the displaced
+//! content checked; creates and moves by `RENAME_NOREPLACE`, the moved content
+//! checked; deletes by renaming the file to its temp) → fsync the folders →
+//! "committed" → remove the temps (the old contents) and the journal.
+//!
+//! Any mismatch on the way rolls everything back and reports a conflict.
+//! Recovery does not trust per-step records: it compares what is actually at
+//! each path with the planned revisions, so a crash between any two system
+//! calls is handled like one at a step boundary. Without "committed" it rolls
+//! back; with it, it only cleans up. What it cannot decide safely (a file
+//! changed again by someone else in the middle) it leaves in place, keeps the
+//! old content as a conflict copy, and reports.
+//!
+//! External programs can see a half-applied transaction for the duration of
+//! the swaps (microseconds to milliseconds); VaultDB clients cannot, because
+//! writes are serialized by the lock.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value as Json, json};
+use vaultdb_core::revision;
+
+use crate::VaultLock;
+use crate::fsx;
+
+/// One change of a transaction. Paths are vault-relative, with `/`.
+/// Ops apply in the order given; a later op sees the result of earlier ones
+/// (a note can be written, then moved).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Op {
+    /// Replace a file that must be at revision `expected`.
+    Write {
+        path: String,
+        expected: String,
+        bytes: Vec<u8>,
+    },
+    /// Create a file that must not exist (missing folders are created).
+    Create { path: String, bytes: Vec<u8> },
+    /// Delete a file that must be at revision `expected`.
+    Delete { path: String, expected: String },
+    /// Rename `from` (at revision `expected`) to `to`, which must not exist.
+    /// Missing folders are created; the file keeps its inode and metadata.
+    Move {
+        from: String,
+        to: String,
+        expected: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// Every op was applied.
+    Committed {
+        /// Late external writes to a replaced file, kept as conflict copies
+        /// (vault-relative). The transaction's content is in place.
+        preserved: Vec<String>,
+    },
+    /// Nothing was changed, except possibly a conflict copy holding the
+    /// proposed content of `path`.
+    Conflict {
+        path: String,
+        /// What was expected at `path` (`None`: that it does not exist).
+        expected: Option<String>,
+        /// What is there now (`None`: nothing).
+        current: Option<String>,
+        /// Conflict copy of the proposed content (vault-relative).
+        proposal: Option<String>,
+        /// Files another program changed while the transaction was undone,
+        /// left as that program wrote them; each message says where the
+        /// earlier content went.
+        unresolved: Vec<String>,
+    },
+}
+
+/// What [`recover`] did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Recovered {
+    /// Unfinished transactions undone.
+    pub rolled_back: usize,
+    /// Committed transactions whose leftovers were removed.
+    pub cleaned: usize,
+    /// Files that could not be put back safely; each message says where the
+    /// content went.
+    pub unresolved: Vec<String>,
+}
+
+/// The transactions folder inside VaultDB's operational folder.
+pub fn txn_dir(ops_dir: &Path) -> PathBuf {
+    ops_dir.join("transactions")
+}
+
+struct Journal(File);
+
+impl Journal {
+    fn append(&mut self, v: Json) -> io::Result<()> {
+        writeln!(self.0, "{v}")?;
+        self.0.sync_all()
+    }
+}
+
+/// One op as the journal records it: enough to undo it from the disk state.
+#[derive(Debug, Clone, PartialEq)]
+struct Entry {
+    kind: &'static str,
+    path: String,
+    /// Move target.
+    to: Option<String>,
+    /// Vault-relative temp (writes, creates, deletes).
+    tmp: Option<String>,
+    expected: Option<String>,
+    new: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct Plan {
+    /// The transaction's id (its journal's name, and part of its temps' names).
+    id: String,
+    entries: Vec<Entry>,
+    /// Folders the transaction created, parents first.
+    dirs: Vec<String>,
+    committed: bool,
+}
+
+fn join(vault: &Path, rel: &str) -> PathBuf {
+    vault.join(rel)
+}
+
+fn rel_parent(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn cur_rev(p: &Path) -> io::Result<Option<String>> {
+    Ok(fsx::read_rev(p)?.map(|x| x.1))
+}
+
+/// Missing folders above `rel`, parents first.
+fn missing_dirs(vault: &Path, rel: &str, out: &mut Vec<String>) {
+    let mut chain = Vec::new();
+    let mut d = rel_parent(rel);
+    while !d.is_empty() && !join(vault, d).is_dir() {
+        chain.push(d.to_string());
+        d = rel_parent(d);
+    }
+    for d in chain.into_iter().rev() {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+}
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Apply `ops` as one transaction. The caller holds the vault lock.
+pub fn commit(vault: &Path, ops_dir: &Path, lock: &VaultLock, ops: &[Op]) -> io::Result<Outcome> {
+    commit_with(vault, ops_dir, lock, ops, &mut |_| false)
+}
+
+/// Raised by the test hook: stop as if the process died here.
+const CRASH: &str = "vaultdb-txn: injected crash";
+
+/// [`commit`] with a hook called after each durable step; when it returns
+/// true the commit stops at once, as if the process died there (tests).
+fn commit_with(
+    vault: &Path,
+    ops_dir: &Path,
+    _lock: &VaultLock,
+    ops: &[Op],
+    hook: &mut dyn FnMut(&str) -> bool,
+) -> io::Result<Outcome> {
+    let crash = |hook: &mut dyn FnMut(&str) -> bool, step: &str| -> io::Result<()> {
+        if hook(step) {
+            Err(io::Error::other(CRASH))
+        } else {
+            Ok(())
+        }
+    };
+
+    // 1. Check every precondition against the disk, following the ops in
+    // order (a path an earlier op changes is checked against that change).
+    // `None` in the map: the path is free (exists() also catches a folder or
+    // an unreadable file there).
+    let mut state: HashMap<String, Option<String>> = HashMap::new();
+    let at = |state: &HashMap<String, Option<String>>, p: &str| -> io::Result<Option<String>> {
+        match state.get(p) {
+            Some(s) => Ok(s.clone()),
+            None => cur_rev(&join(vault, p)),
+        }
+    };
+    let occupied = |state: &HashMap<String, Option<String>>, p: &str| match state.get(p) {
+        Some(s) => s.is_some(),
+        None => join(vault, p).exists(),
+    };
+    let mut changes: Vec<(String, Option<String>)> = Vec::new();
+    for op in ops {
+        let conflict = |path: &str, expected: Option<&str>, current: Option<String>| {
+            Ok(Outcome::Conflict {
+                path: path.to_string(),
+                expected: expected.map(String::from),
+                current,
+                proposal: None,
+                unresolved: vec![],
+            })
+        };
+        match op {
+            Op::Write {
+                path,
+                expected,
+                bytes,
+            } => {
+                let cur = at(&state, path)?;
+                if cur.as_deref() != Some(expected) {
+                    return conflict(path, Some(expected), cur);
+                }
+                if revision(bytes) == *expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{path}: a write that changes nothing"),
+                    ));
+                }
+                changes.push((path.clone(), Some(revision(bytes))));
+            }
+            Op::Create { path, bytes } => {
+                if occupied(&state, path) {
+                    return conflict(path, None, at(&state, path)?);
+                }
+                changes.push((path.clone(), Some(revision(bytes))));
+            }
+            Op::Delete { path, expected } => {
+                let cur = at(&state, path)?;
+                if cur.as_deref() != Some(expected) {
+                    return conflict(path, Some(expected), cur);
+                }
+                changes.push((path.clone(), None));
+            }
+            Op::Move { from, to, expected } => {
+                let cur = at(&state, from)?;
+                if cur.as_deref() != Some(expected) {
+                    return conflict(from, Some(expected), cur);
+                }
+                if occupied(&state, to) {
+                    return conflict(to, None, at(&state, to)?);
+                }
+                changes.push((from.clone(), None));
+                changes.push((to.clone(), Some(expected.clone())));
+            }
+        }
+        for (p, s) in changes.drain(..) {
+            state.insert(p, s);
+        }
+    }
+
+    // 2. Journal the plan.
+    let id = format!(
+        "{}-{}-{}",
+        fsx::now_stamp(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut plan = Plan::default();
+    for (i, op) in ops.iter().enumerate() {
+        let tmp = |p: &str| {
+            let d = rel_parent(p);
+            let name = format!(".vaultdb-{id}-{i}.tmp");
+            Some(if d.is_empty() {
+                name
+            } else {
+                format!("{d}/{name}")
+            })
+        };
+        let e = match op {
+            Op::Write {
+                path,
+                expected,
+                bytes,
+            } => Entry {
+                kind: "write",
+                path: path.clone(),
+                to: None,
+                tmp: tmp(path),
+                expected: Some(expected.clone()),
+                new: Some(revision(bytes)),
+            },
+            Op::Create { path, bytes } => {
+                missing_dirs(vault, path, &mut plan.dirs);
+                Entry {
+                    kind: "create",
+                    path: path.clone(),
+                    to: None,
+                    tmp: tmp(path),
+                    expected: None,
+                    new: Some(revision(bytes)),
+                }
+            }
+            Op::Delete { path, expected } => Entry {
+                kind: "delete",
+                path: path.clone(),
+                to: None,
+                tmp: tmp(path),
+                expected: Some(expected.clone()),
+                new: None,
+            },
+            Op::Move { from, to, expected } => {
+                missing_dirs(vault, to, &mut plan.dirs);
+                Entry {
+                    kind: "move",
+                    path: from.clone(),
+                    to: Some(to.clone()),
+                    tmp: None,
+                    expected: Some(expected.clone()),
+                    new: Some(expected.clone()),
+                }
+            }
+        };
+        plan.entries.push(e);
+    }
+    let jdir = txn_dir(ops_dir);
+    std::fs::create_dir_all(&jdir)?;
+    let jpath = jdir.join(format!("{id}.journal"));
+    let mut j = Journal(
+        OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&jpath)?,
+    );
+    let entries: Vec<Json> = plan
+        .entries
+        .iter()
+        .map(|e| {
+            json!({"kind": e.kind, "path": e.path, "to": e.to, "tmp": e.tmp,
+                   "expected": e.expected, "new": e.new})
+        })
+        .collect();
+    j.append(json!({"begin": id, "ops": entries, "dirs": plan.dirs}))?;
+    fsx::fsync_dir(&jdir)?;
+    crash(hook, "journal")?;
+
+    let result = apply(vault, ops, &plan, &mut j, hook);
+    match result {
+        Ok(out) => {
+            std::fs::remove_file(&jpath)?;
+            fsx::fsync_dir(&jdir)?;
+            crash(hook, "done")?;
+            Ok(out)
+        }
+        Err(e) if e.to_string() == CRASH => Err(e),
+        Err(e) => {
+            // Undo now rather than at the next start. If that fails too, the
+            // journal stays and recovery tries again.
+            let plan = read_plan(&jpath)?;
+            if plan.committed {
+                return Err(e);
+            }
+            let unresolved = rollback(vault, &plan)?;
+            std::fs::remove_file(&jpath)?;
+            if unresolved.is_empty() {
+                Err(e)
+            } else {
+                Err(io::Error::new(
+                    e.kind(),
+                    format!("{e}; undoing it left: {}", unresolved.join("; ")),
+                ))
+            }
+        }
+    }
+}
+
+/// Steps 3 to 6 of a commit; on a conflict, rolls back and reports it.
+fn apply(
+    vault: &Path,
+    ops: &[Op],
+    plan: &Plan,
+    j: &mut Journal,
+    hook: &mut dyn FnMut(&str) -> bool,
+) -> io::Result<Outcome> {
+    let crash = |hook: &mut dyn FnMut(&str) -> bool, step: &str| -> io::Result<()> {
+        if hook(step) {
+            Err(io::Error::other(CRASH))
+        } else {
+            Ok(())
+        }
+    };
+    let tmp_of = |e: &Entry| join(vault, e.tmp.as_deref().unwrap_or_default());
+
+    // 3. Folders, then temps with the new content, fsynced; then "prepared".
+    for d in &plan.dirs {
+        match std::fs::create_dir(join(vault, d)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for e in &plan.entries {
+        for p in [Some(&e.path), e.to.as_ref()].into_iter().flatten() {
+            dirs.push(fsx::parent(&join(vault, p)).to_path_buf());
+        }
+    }
+    for d in &plan.dirs {
+        dirs.push(fsx::parent(&join(vault, d)).to_path_buf());
+    }
+    dirs.sort();
+    dirs.dedup();
+    for (i, (op, e)) in ops.iter().zip(&plan.entries).enumerate() {
+        match op {
+            Op::Write { path, bytes, .. } => {
+                fsx::write_new(&tmp_of(e), bytes, Some(&join(vault, path)))?
+            }
+            Op::Create { bytes, .. } => fsx::write_new(&tmp_of(e), bytes, None)?,
+            Op::Delete { .. } | Op::Move { .. } => continue,
+        }
+        crash(hook, &format!("temp {i}"))?;
+    }
+    for d in &dirs {
+        fsx::fsync_dir(d)?;
+    }
+    j.append(json!({"prepared": true}))?;
+    crash(hook, "prepared")?;
+
+    // 4. Apply, in order.
+    for (i, (op, e)) in ops.iter().zip(&plan.entries).enumerate() {
+        let abs = join(vault, &e.path);
+        let conflict: Option<(&str, Option<String>)> = match op {
+            Op::Write { expected, .. } => match fsx::exchange(&tmp_of(e), &abs) {
+                Err(x) if x.kind() == io::ErrorKind::NotFound => Some((&e.path, None)),
+                Err(x) if x.kind() == io::ErrorKind::Unsupported => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this filesystem cannot swap files atomically \
+                         (RENAME_EXCHANGE), which changes to several files need",
+                    ));
+                }
+                Err(x) => return Err(x),
+                Ok(()) => {
+                    crash(hook, &format!("apply {i}"))?;
+                    let displaced = cur_rev(&tmp_of(e))?;
+                    (displaced.as_deref() != Some(expected)).then_some((&e.path, displaced))
+                }
+            },
+            Op::Create { .. } => match fsx::rename_noreplace(&tmp_of(e), &abs) {
+                Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                    Some((&e.path, cur_rev(&abs)?))
+                }
+                Err(x) => return Err(x),
+                Ok(()) => {
+                    crash(hook, &format!("apply {i}"))?;
+                    None
+                }
+            },
+            Op::Delete { expected, .. } => match fsx::rename_noreplace(&abs, &tmp_of(e)) {
+                Err(x) if x.kind() == io::ErrorKind::NotFound => Some((&e.path, None)),
+                Err(x) => return Err(x),
+                Ok(()) => {
+                    crash(hook, &format!("apply {i}"))?;
+                    let moved = cur_rev(&tmp_of(e))?;
+                    (moved.as_deref() != Some(expected)).then_some((&e.path, moved))
+                }
+            },
+            Op::Move { to, expected, .. } => {
+                let dest = join(vault, to);
+                match fsx::rename_noreplace(&abs, &dest) {
+                    Err(x) if x.kind() == io::ErrorKind::NotFound => Some((&e.path, None)),
+                    Err(x) if x.kind() == io::ErrorKind::AlreadyExists => {
+                        Some((to.as_str(), cur_rev(&dest)?))
+                    }
+                    Err(x) => return Err(x),
+                    Ok(()) => {
+                        crash(hook, &format!("apply {i}"))?;
+                        let moved = cur_rev(&dest)?;
+                        if moved.as_deref() != Some(expected) {
+                            // Changed just before the rename: it is the
+                            // user's edit of `from`; put it back there.
+                            fsx::rename_noreplace(&dest, &abs)?;
+                            Some((&e.path, moved))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        };
+        if let Some((path, current)) = conflict {
+            let proposal = match op {
+                Op::Write { path, bytes, .. } | Op::Create { path, bytes } => {
+                    let c = fsx::conflict_path(&join(vault, path));
+                    fsx::write_new(&c, bytes, None)?;
+                    Some(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into())
+                }
+                _ => None,
+            };
+            let expected = match op {
+                Op::Create { .. } => None,
+                Op::Move { to, .. } if to == path => None,
+                Op::Write { expected, .. }
+                | Op::Delete { expected, .. }
+                | Op::Move { expected, .. } => Some(expected.clone()),
+            };
+            let unresolved = rollback(vault, plan)?;
+            j.append(json!({"rolled_back": true}))?;
+            return Ok(Outcome::Conflict {
+                path: path.to_string(),
+                expected,
+                current,
+                proposal,
+                unresolved,
+            });
+        }
+    }
+    for d in &dirs {
+        fsx::fsync_dir(d)?;
+    }
+    crash(hook, "synced")?;
+
+    // 5. The commit point.
+    j.append(json!({"committed": true}))?;
+    crash(hook, "committed")?;
+
+    // 6. Clean up. A program that opened a replaced file just before its swap
+    // may still be writing to it: keep any such late write.
+    let mut preserved = Vec::new();
+    if ops.iter().any(|o| matches!(o, Op::Write { .. })) {
+        std::thread::sleep(crate::verified::GRACE);
+    }
+    for (i, e) in plan.entries.iter().enumerate() {
+        let Some(t) = &e.tmp else { continue };
+        let t = join(vault, t);
+        if e.kind == "write" && cur_rev(&t)? != e.expected {
+            let c = fsx::keep_as_conflict(&t, &join(vault, &e.path))?;
+            preserved.push(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into());
+        } else if t.exists() {
+            std::fs::remove_file(&t)?;
+        }
+        crash(hook, &format!("clean {i}"))?;
+    }
+    Ok(Outcome::Committed { preserved })
+}
+
+/// Is `rel` a plain vault-relative path that recovery may touch: only
+/// normal components, outside `.vaultdb`, and through no symbolic link?
+fn safe_rel(vault: &Path, rel: &str) -> bool {
+    let p = Path::new(rel);
+    let plain = !rel.is_empty()
+        && !rel.contains('\\')
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && !rel
+            .split('/')
+            .next()
+            .is_some_and(|c| c == vaultdb_core::OPS_DIR);
+    if !plain {
+        return false;
+    }
+    let mut a = vault.to_path_buf();
+    for c in p.components() {
+        a.push(c);
+        if std::fs::symlink_metadata(&a).is_ok_and(|m| m.file_type().is_symlink()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Check a journal's plan before acting on it: every path must be a plain
+/// path in the vault, and every temp the one this transaction would have
+/// named beside its file. A journal that fails is not used.
+fn validate(vault: &Path, id: &str, p: &Plan) -> Result<(), String> {
+    for (i, e) in p.entries.iter().enumerate() {
+        for r in [Some(&e.path), e.to.as_ref()].into_iter().flatten() {
+            if !safe_rel(vault, r) {
+                return Err(format!("unsafe path {r:?}"));
+            }
+        }
+        if let Some(t) = &e.tmp {
+            let d = rel_parent(&e.path);
+            let name = format!(".vaultdb-{id}-{i}.tmp");
+            let want = if d.is_empty() {
+                name
+            } else {
+                format!("{d}/{name}")
+            };
+            if *t != want {
+                return Err(format!("unexpected temp {t:?}"));
+            }
+        }
+    }
+    match p.dirs.iter().find(|d| !safe_rel(vault, d)) {
+        Some(d) => Err(format!("unsafe folder {d:?}")),
+        None => Ok(()),
+    }
+}
+
+fn read_plan(jpath: &Path) -> io::Result<Plan> {
+    let mut p = Plan::default();
+    for line in io::BufReader::new(File::open(jpath)?).lines() {
+        let Ok(v) = serde_json::from_str::<Json>(&line?) else {
+            break; // a torn last line: the step it records did not complete
+        };
+        if let Some(id) = v["begin"].as_str() {
+            p.id = id.to_string();
+        }
+        if let Some(ops) = v["ops"].as_array() {
+            let s = |o: &Json, k: &str| o[k].as_str().map(String::from);
+            for o in ops {
+                let kind = match o["kind"].as_str() {
+                    Some("write") => "write",
+                    Some("create") => "create",
+                    Some("delete") => "delete",
+                    Some("move") => "move",
+                    _ => "unknown",
+                };
+                p.entries.push(Entry {
+                    kind,
+                    path: s(o, "path").unwrap_or_default(),
+                    to: s(o, "to"),
+                    tmp: s(o, "tmp"),
+                    expected: s(o, "expected"),
+                    new: s(o, "new"),
+                });
+            }
+            p.dirs = v["dirs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        p.committed |= v["committed"] == true;
+    }
+    Ok(p)
+}
+
+/// Undo a plan from the state on disk, last op first. Every rule is a no-op
+/// for an op that was never applied. Returns what it could not put back.
+fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
+    let mut unresolved = Vec::new();
+    for e in plan.entries.iter().rev() {
+        let abs = join(vault, &e.path);
+        let tmp = e.tmp.as_deref().map(|t| join(vault, t));
+        let p = cur_rev(&abs)?;
+        let t = match &tmp {
+            Some(t) => cur_rev(t)?,
+            None => None,
+        };
+        let ours = |r: &Option<String>| r.is_some() && *r == e.new;
+        match (e.kind, &tmp) {
+            ("write", Some(tmp)) => {
+                if t.is_none() {
+                    // never swapped and no temp, or already undone
+                } else if ours(&p) {
+                    fsx::exchange(tmp, &abs)?; // swap back, then drop the proposal
+                    std::fs::remove_file(tmp)?;
+                } else if t == e.expected {
+                    // swapped, then the file changed again: keep the old content
+                    let c = fsx::keep_as_conflict(tmp, &abs)?;
+                    unresolved.push(format!(
+                        "{}: changed by another program during the change; its \
+                         earlier content is kept in {}",
+                        e.path,
+                        rel(vault, &c)
+                    ));
+                } else {
+                    std::fs::remove_file(tmp)?; // the (possibly partial) proposal
+                }
+            }
+            ("create", Some(tmp)) => {
+                if t.is_some() {
+                    std::fs::remove_file(tmp)?;
+                } else if ours(&p) {
+                    fsx::rename_noreplace(&abs, tmp)?;
+                    std::fs::remove_file(tmp)?;
+                }
+            }
+            ("delete", Some(tmp)) => {
+                if t.is_some() {
+                    if p.is_none() {
+                        fsx::rename_noreplace(tmp, &abs)?;
+                    } else {
+                        let c = fsx::keep_as_conflict(tmp, &abs)?;
+                        unresolved.push(format!(
+                            "{}: created again during the change; the deleted \
+                             content is kept in {}",
+                            e.path,
+                            rel(vault, &c)
+                        ));
+                    }
+                }
+            }
+            ("move", None) => {
+                let Some(to) = &e.to else { continue };
+                let dest = join(vault, to);
+                let d = cur_rev(&dest)?;
+                if abs.exists() || d.is_none() {
+                    // never moved, or already moved back
+                } else if d == e.expected {
+                    fsx::rename_noreplace(&dest, &abs)?;
+                    fsx::fsync_dir(fsx::parent(&dest))?;
+                } else {
+                    unresolved.push(format!(
+                        "{}: moved to {to} and then changed by another program; \
+                         left at {to}",
+                        e.path
+                    ));
+                }
+            }
+            _ => unresolved.push(format!("{}: unknown change {:?}", e.path, e.kind)),
+        }
+        fsx::fsync_dir(fsx::parent(&abs))?;
+    }
+    // Folders the transaction made, deepest first, if they are empty again.
+    for d in plan.dirs.iter().rev() {
+        let _ = std::fs::remove_dir(join(vault, d));
+    }
+    Ok(unresolved)
+}
+
+fn rel(vault: &Path, p: &Path) -> String {
+    p.strip_prefix(vault).unwrap_or(p).to_string_lossy().into()
+}
+
+/// Finish or undo every transaction left by a VaultDB process that stopped
+/// in the middle. Run it before reading or writing (the caller holds the lock).
+pub fn recover(vault: &Path, ops_dir: &Path, _lock: &VaultLock) -> io::Result<Recovered> {
+    let mut out = Recovered::default();
+    let dir = txn_dir(ops_dir);
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    let mut journals: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "journal"))
+        .collect();
+    if journals.is_empty() {
+        return Ok(out);
+    }
+    journals.sort();
+    // Undo the newest first: a later transaction may build on an earlier one.
+    for jp in journals.iter().rev() {
+        let plan = read_plan(jp)?;
+        let named = jp
+            .file_stem()
+            .is_some_and(|s| s.to_string_lossy() == plan.id);
+        let checked = if named {
+            validate(vault, &plan.id, &plan)
+        } else {
+            Err("its name does not match its id".into())
+        };
+        if let Err(why) = checked {
+            // Not ours to act on: set it aside, once, and say so.
+            let aside = jp.with_extension("rejected");
+            std::fs::rename(jp, &aside)?;
+            out.unresolved.push(format!(
+                "{}: not used ({why}); kept as {}",
+                jp.display(),
+                aside.display()
+            ));
+            continue;
+        }
+        if plan.committed {
+            for e in &plan.entries {
+                let Some(t) = &e.tmp else { continue };
+                let t = join(vault, t);
+                if e.kind == "write" && t.exists() && cur_rev(&t)? != e.expected {
+                    let c = fsx::keep_as_conflict(&t, &join(vault, &e.path))?;
+                    out.unresolved.push(format!(
+                        "{}: written to by another program while it was replaced; \
+                         that write is kept in {}",
+                        e.path,
+                        rel(vault, &c)
+                    ));
+                } else if t.exists() {
+                    std::fs::remove_file(t)?;
+                }
+            }
+            out.cleaned += 1;
+        } else {
+            out.unresolved.extend(rollback(vault, &plan)?);
+            out.rolled_back += 1;
+        }
+        std::fs::remove_file(jp)?;
+    }
+    fsx::fsync_dir(&dir)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn vault(name: &str) -> (PathBuf, PathBuf) {
+        let d = std::env::temp_dir().join(format!("vaultdb-txn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ops = d.join(".vaultdb");
+        (d, ops)
+    }
+
+    fn lock(ops: &Path) -> VaultLock {
+        VaultLock::acquire(ops, Duration::ZERO).unwrap()
+    }
+
+    const OLD: &[(&str, &str)] = &[
+        ("a.md", "---\nqty: 1\n---\nA\n"),
+        ("b.md", "B old\n"),
+        ("sub/c.md", "C old\n"),
+        ("d.md", "D\n"),
+        ("m.md", "M [[a]]\n"),
+    ];
+
+    /// Five kinds of change, including a note written and then moved into a
+    /// folder that does not exist yet.
+    fn fixture(v: &Path) -> Vec<Op> {
+        for (p, c) in OLD {
+            std::fs::create_dir_all(fsx::parent(&v.join(p))).unwrap();
+            std::fs::write(v.join(p), c).unwrap();
+        }
+        let r = |s: &str| revision(s.as_bytes());
+        vec![
+            Op::Write {
+                path: "a.md".into(),
+                expected: r(OLD[0].1),
+                bytes: b"---\nqty: 2\n---\nA\n".to_vec(),
+            },
+            Op::Write {
+                path: "sub/c.md".into(),
+                expected: r(OLD[2].1),
+                bytes: b"C new\n".to_vec(),
+            },
+            Op::Create {
+                path: "sub/new.md".into(),
+                bytes: b"created\n".to_vec(),
+            },
+            Op::Delete {
+                path: "d.md".into(),
+                expected: r(OLD[3].1),
+            },
+            Op::Write {
+                path: "m.md".into(),
+                expected: r(OLD[4].1),
+                bytes: b"M [[a]] moved\n".to_vec(),
+            },
+            Op::Move {
+                from: "m.md".into(),
+                to: "x/y/m.md".into(),
+                expected: r("M [[a]] moved\n"),
+            },
+        ]
+    }
+
+    /// Every file of the vault outside `.vaultdb`, with its content.
+    fn files(v: &Path) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![v.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if e.file_name() != ".vaultdb" {
+                        stack.push(p);
+                    }
+                } else {
+                    out.push((rel(v, &p), std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn dirs(v: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![v.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.path().is_dir() && e.file_name() != ".vaultdb" {
+                    out.push(rel(v, &e.path()));
+                    stack.push(e.path());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn old_state() -> Vec<(String, String)> {
+        let mut v: Vec<_> = OLD
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn new_state() -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = [
+            ("a.md", "---\nqty: 2\n---\nA\n"),
+            ("b.md", "B old\n"),
+            ("sub/c.md", "C new\n"),
+            ("sub/new.md", "created\n"),
+            ("x/y/m.md", "M [[a]] moved\n"),
+        ]
+        .iter()
+        .map(|(p, c)| (p.to_string(), c.to_string()))
+        .collect();
+        v.sort();
+        v
+    }
+
+    fn journals(ops: &Path) -> usize {
+        std::fs::read_dir(txn_dir(ops)).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn commits_everything() {
+        let (v, ops) = vault("commit");
+        let plan = fixture(&v);
+        let l = lock(&ops);
+        let out = commit(&v, &ops, &l, &plan).unwrap();
+        assert_eq!(out, Outcome::Committed { preserved: vec![] });
+        assert_eq!(files(&v), new_state());
+        assert_eq!(journals(&ops), 0);
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn a_crash_at_any_step_recovers_to_all_old_or_all_new() {
+        // Count the steps of an undisturbed run, then crash after each one.
+        let (v, ops) = vault("steps");
+        let plan = fixture(&v);
+        let mut steps = Vec::new();
+        commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
+            steps.push(s.to_string());
+            false
+        })
+        .unwrap();
+        assert!(steps.len() > 10, "{steps:?}");
+        let committed = steps.iter().position(|s| s == "committed").unwrap();
+        for (n, step) in steps.iter().enumerate() {
+            let (v, ops) = vault(&format!("crash-{n}"));
+            let plan = fixture(&v);
+            let mut k = 0;
+            let r = commit_with(&v, &ops, &lock(&ops), &plan, &mut |_| {
+                k += 1;
+                k == n + 1
+            });
+            if step == "done" {
+                // After the journal is gone there is nothing left to recover.
+                assert!(r.is_err());
+                assert_eq!(files(&v), new_state());
+                continue;
+            }
+            assert_eq!(r.unwrap_err().to_string(), CRASH, "step {step}");
+            let rec = recover(&v, &ops, &lock(&ops)).unwrap();
+            assert!(rec.unresolved.is_empty(), "{step}: {rec:?}");
+            if n < committed {
+                assert_eq!(rec.rolled_back, 1, "{step}");
+                assert_eq!(files(&v), old_state(), "crash after {step}");
+                assert_eq!(dirs(&v), vec!["sub"], "crash after {step}");
+            } else {
+                assert_eq!(rec.cleaned, 1, "{step}");
+                assert_eq!(files(&v), new_state(), "crash after {step}");
+            }
+            assert_eq!(journals(&ops), 0);
+            std::fs::remove_dir_all(&v).unwrap();
+        }
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn a_journal_with_foreign_paths_is_set_aside_not_used() {
+        let (v, ops) = vault("forged");
+        let outside = v.with_extension("outside");
+        std::fs::write(&outside, "keep me\n").unwrap();
+        std::fs::write(v.join("a.md"), "A\n").unwrap();
+        let dir = txn_dir(&ops);
+        std::fs::create_dir_all(&dir).unwrap();
+        let forged = [
+            json!({"kind": "create", "path": "../x.md", "tmp": "../x.outside", "new": "n"}),
+            json!({"kind": "create", "path": "a.md", "tmp": "a.md", "new": "n"}),
+            json!({"kind": "move", "path": ".vaultdb/locks/write.lock", "to": "a.md", "expected": "e"}),
+        ];
+        for (n, op) in forged.iter().enumerate() {
+            let id = format!("forged-{n}");
+            let line = json!({"begin": id, "ops": [op], "dirs": []});
+            std::fs::write(dir.join(format!("{id}.journal")), format!("{line}\n")).unwrap();
+        }
+        let rec = recover(&v, &ops, &lock(&ops)).unwrap();
+        assert_eq!(rec.unresolved.len(), 3, "{rec:?}");
+        assert_eq!(rec.rolled_back + rec.cleaned, 0);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+        assert_eq!(std::fs::read_to_string(v.join("a.md")).unwrap(), "A\n");
+        // Set aside once: the next recovery has nothing to do.
+        let rec = recover(&v, &ops, &lock(&ops)).unwrap();
+        assert_eq!(rec, Recovered::default());
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn a_stale_revision_changes_nothing() {
+        let (v, ops) = vault("stale");
+        let plan = fixture(&v);
+        std::fs::write(v.join("sub/c.md"), "C theirs\n").unwrap();
+        let out = commit(&v, &ops, &lock(&ops), &plan).unwrap();
+        let Outcome::Conflict {
+            path,
+            current,
+            proposal,
+            ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(path, "sub/c.md");
+        assert_eq!(current, Some(revision(b"C theirs\n")));
+        assert_eq!(proposal, None);
+        let mut old = old_state();
+        old.iter_mut().find(|f| f.0 == "sub/c.md").unwrap().1 = "C theirs\n".into();
+        assert_eq!(files(&v), old);
+        assert_eq!(journals(&ops), 0);
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn a_move_onto_an_existing_file_is_a_conflict() {
+        let (v, ops) = vault("occupied");
+        let plan = fixture(&v);
+        std::fs::create_dir_all(v.join("x/y")).unwrap();
+        std::fs::write(v.join("x/y/m.md"), "someone else\n").unwrap();
+        let out = commit(&v, &ops, &lock(&ops), &plan).unwrap();
+        assert!(
+            matches!(&out, Outcome::Conflict { path, expected: None, .. } if path == "x/y/m.md"),
+            "{out:?}"
+        );
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn an_external_save_during_the_swaps_rolls_everything_back() {
+        // b.md is not in the fixture's plan: add a write to it, and change it
+        // on disk after the temps are prepared (between check and swap).
+        let (v, ops) = vault("race");
+        let mut plan = fixture(&v);
+        plan.push(Op::Write {
+            path: "b.md".into(),
+            expected: revision(b"B old\n"),
+            bytes: b"B new\n".to_vec(),
+        });
+        let vv = v.clone();
+        let out = commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
+            if s == "prepared" {
+                std::fs::write(vv.join("b.md"), "B theirs\n").unwrap();
+            }
+            false
+        })
+        .unwrap();
+        let Outcome::Conflict {
+            path,
+            current,
+            proposal: Some(copy),
+            ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(path, "b.md");
+        assert_eq!(current, Some(revision(b"B theirs\n")));
+        assert_eq!(std::fs::read_to_string(v.join(&copy)).unwrap(), "B new\n");
+        std::fs::remove_file(v.join(&copy)).unwrap();
+        let mut old = old_state();
+        old.iter_mut().find(|f| f.0 == "b.md").unwrap().1 = "B theirs\n".into();
+        assert_eq!(files(&v), old);
+        assert_eq!(dirs(&v), vec!["sub"]);
+        assert_eq!(journals(&ops), 0);
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
+    #[test]
+    fn a_note_edited_just_before_its_move_stays_where_it_was() {
+        let (v, ops) = vault("move-race");
+        let plan = fixture(&v);
+        let vv = v.clone();
+        // m.md is written by op 4 and moved by op 5: edit it between the two.
+        let out = commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
+            if s == "apply 4" {
+                std::fs::write(vv.join("m.md"), "M theirs\n").unwrap();
+            }
+            false
+        })
+        .unwrap();
+        let Outcome::Conflict {
+            path, unresolved, ..
+        } = &out
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(path, "m.md");
+        // The write of m.md was swapped in, then overwritten by "theirs":
+        // rollback keeps theirs in place and the pre-transaction content as a
+        // conflict copy, and says so.
+        assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+        let all = files(&v);
+        assert!(
+            all.contains(&("m.md".into(), "M theirs\n".into())),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|(p, c)| p.starts_with("m.conflict.") && c == OLD[4].1),
+            "{all:?}"
+        );
+        assert_eq!(files(&v).len(), OLD.len() + 1);
+        assert!(!v.join("x").exists());
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+}

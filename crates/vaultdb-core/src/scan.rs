@@ -99,6 +99,12 @@ pub fn is_conflict_copy(path: &str) -> bool {
         .contains(".conflict.")
 }
 
+/// VaultDB's own temp files (`.vaultdb-*.tmp`, beside the files being
+/// written): never part of the vault, even while they exist.
+pub fn is_temp(name: &str) -> bool {
+    name.starts_with(".vaultdb-") && name.ends_with(".tmp")
+}
+
 /// List every file under `root`. Symbolic links are not followed.
 pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Scan> {
     if !root.is_dir() {
@@ -138,7 +144,7 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Scan> {
                 if opts.includes_dir(&name) {
                     stack.push(path);
                 }
-            } else if ft.is_file() {
+            } else if ft.is_file() && !is_temp(&name) {
                 let md = match entry.metadata() {
                     Ok(m) => m,
                     Err(e) => {
@@ -185,6 +191,8 @@ mod tests {
         for f in [
             "Note.md",
             ".hidden-file.md",
+            ".vaultdb-20261214T000000Z-1-0-3.tmp",
+            "Projects/.vaultdb-7-2.tmp",
             ".agents/AGENTS.md",
             "Projects/.agents/AGENTS.md",
             ".obsidian/app.json",

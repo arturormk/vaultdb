@@ -86,6 +86,10 @@ pub struct Link {
     pub display: Option<String>,
     /// URL with a scheme (`https:`, `mailto:` …).
     pub external: bool,
+    /// Byte range in the note's text: the whole link in the body
+    /// (`[[…]]`, `[…](…)`), or the frontmatter value that holds a property
+    /// link. Empty for links not read from a note.
+    pub span: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,7 +263,8 @@ pub fn structure(content: &str, body_start: usize, lines: &Lines) -> Structure {
                 ..
             }) => {
                 let embed = matches!(ev, Event::Start(MdTag::Image { .. }));
-                let l = make_link(link_type, dest_url, embed, lines.line_of(at));
+                let span = at..body_start + range.end;
+                let l = make_link(link_type, dest_url, embed, lines.line_of(at), span);
                 s.links.push(l);
                 link = Some((s.links.len() - 1, String::new()));
             }
@@ -364,9 +369,18 @@ pub fn structure(content: &str, body_start: usize, lines: &Lines) -> Structure {
     s
 }
 
-fn make_link(link_type: LinkType, dest: &str, embed: bool, line: usize) -> Link {
+fn make_link(
+    link_type: LinkType,
+    dest: &str,
+    embed: bool,
+    line: usize,
+    span: std::ops::Range<usize>,
+) -> Link {
     match link_type {
         LinkType::WikiLink { .. } => {
+            // In a table, `[[Note\|text]]` escapes the pipe; the backslash is
+            // not part of the target.
+            let dest = dest.strip_suffix('\\').unwrap_or(dest);
             let (target, subpath) = split_subpath(dest);
             Link {
                 line,
@@ -376,6 +390,7 @@ fn make_link(link_type: LinkType, dest: &str, embed: bool, line: usize) -> Link 
                 subpath,
                 display: None,
                 external: false,
+                span,
             }
         }
         _ => {
@@ -393,6 +408,7 @@ fn make_link(link_type: LinkType, dest: &str, embed: bool, line: usize) -> Link 
                 subpath,
                 display: None,
                 external,
+                span,
             }
         }
     }

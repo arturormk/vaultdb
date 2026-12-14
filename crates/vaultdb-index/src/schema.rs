@@ -5,7 +5,7 @@
 //! [`VERSION`] or the analyzer changes, the index file is deleted and rebuilt.
 
 /// Bump when the schema or the meaning of any stored value changes.
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 
 /// Stemmers and their version: a change means different tokens (D3).
 pub fn analyzer_version() -> String {

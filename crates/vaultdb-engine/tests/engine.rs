@@ -382,3 +382,212 @@ fn unsafe_paths_and_edits_are_refused() {
     after.retain(|f| f != "Anchored.md");
     assert_eq!(before, after);
 }
+
+fn read(t: &Tmp, p: &str) -> String {
+    std::fs::read_to_string(t.0.join(p)).unwrap()
+}
+
+/// Links that do not reach a file, other than the fixture's own.
+fn broken(v: &Vault) -> serde_json::Value {
+    rows(
+        v,
+        "SELECT path, target FROM links WHERE status = 'unresolved' AND target <> 'Nowhere' ORDER BY path, line",
+    )
+}
+
+#[test]
+fn renaming_a_note_updates_every_link_in_one_change() {
+    let (t, mut v) = vault("rename");
+    let m = v
+        .move_path(
+            "Projects/Alpha.md",
+            "Projects/Alpha Prime.md",
+            None,
+            &vaultdb_engine::MoveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(m.to, "Projects/Alpha Prime.md");
+    assert!(!t.0.join("Projects/Alpha.md").exists());
+    assert!(read(&t, "Home.md").contains("[[Projects/Alpha Prime|Alpha]]"));
+    assert!(read(&t, "People/Ana.md").contains("Ana leads [[Alpha Prime]]."));
+    assert!(read(&t, "Projects/Beta.md").contains("links to [[Alpha Prime]]."));
+    let own = read(&t, "Projects/Alpha Prime.md");
+    assert!(own.contains("[Home](../Home.md). Details in [[Alpha Prime#Risks]] and [[#Risks]]."));
+    let mut paths: Vec<&str> = m.updated.iter().map(|u| u.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "Home.md",
+            "People/Ana.md",
+            "Projects/Alpha Prime.md",
+            "Projects/Beta.md"
+        ]
+    );
+    assert_eq!(
+        m.revision,
+        vaultdb_core::revision(own.as_bytes()),
+        "the moved note's revision"
+    );
+    // The index is current: nothing points at the old name, the new one is there.
+    assert_eq!(broken(&v), json!([]));
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT count(*) FROM links WHERE resolved = 'Projects/Alpha Prime.md'"
+        ),
+        json!([[5]])
+    );
+    // Plain mentions of the old name are reported, not changed.
+    assert!(
+        m.mentions
+            .iter()
+            .any(|x| x.path == "Projects/Alpha Prime.md" && x.text == "# Alpha"),
+        "{:?}",
+        m.mentions
+    );
+    // The display text of a rewritten link still says Alpha; the new name
+    // itself does not count.
+    let at: Vec<(&str, usize)> = m
+        .mentions
+        .iter()
+        .map(|x| (x.path.as_str(), x.line))
+        .collect();
+    assert_eq!(at, [("Home.md", 8), ("Projects/Alpha Prime.md", 7)]);
+}
+
+#[test]
+fn moving_keeps_names_that_still_work_and_fixes_relative_links() {
+    let (t, mut v) = vault("move");
+    let opts = vaultdb_engine::MoveOptions::default();
+    let before_ana = read(&t, "People/Ana.md");
+    let m = v
+        .move_path("Projects/Alpha.md", "Alpha.md", None, &opts)
+        .unwrap();
+    assert_eq!(
+        read(&t, "People/Ana.md"),
+        before_ana,
+        "[[Alpha]] still works"
+    );
+    assert!(read(&t, "Home.md").contains("[[Alpha|Alpha]]"));
+    assert!(read(&t, "Alpha.md").contains("Back to [Home](Home.md)."));
+    assert_eq!(m.updated.len(), 2, "{:?}", m.updated);
+    // Into a folder (named with a trailing slash), and an attachment.
+    v.move_path("Alpha.md", "Archive/", None, &opts).unwrap();
+    // `Home.md` has no folder: it still finds Home.md by name (as in
+    // Obsidian), so the link is left as it is.
+    assert!(read(&t, "Archive/Alpha.md").contains("Back to [Home](Home.md)."));
+    v.move_path("assets/diagram.svg", "img/diagram.svg", None, &opts)
+        .unwrap();
+    let home = read(&t, "Home.md");
+    assert!(home.contains("[the diagram](img/diagram.svg)"), "{home}");
+    assert!(home.contains("![[diagram.svg]]"));
+    assert_eq!(broken(&v), json!([]));
+    // Refusals change nothing.
+    let e = v
+        .move_path("Home.md", "People/Ana.md", None, &opts)
+        .unwrap_err();
+    assert!(matches!(e, Error::AlreadyExists(_)), "{e}");
+    let e = v.move_path("Home.md", "Home.txt", None, &opts).unwrap_err();
+    assert!(e.to_string().contains("keep the extension .md"), "{e}");
+    let e = v
+        .move_path("Home.md", "Start.md", Some("blake3:stale"), &opts)
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict { .. }), "{e}");
+    let e = v
+        .move_path("Home.md", ".obsidian/Home.md", None, &opts)
+        .unwrap_err();
+    assert!(matches!(e, Error::Protected(_)), "{e}");
+    assert!(t.0.join("Home.md").exists());
+}
+
+#[test]
+fn a_new_name_that_makes_other_links_ambiguous_disambiguates_them() {
+    let (t, mut v) = vault("ambiguous");
+    v.move_path(
+        "People/Ana.md",
+        "People/Beta.md",
+        None,
+        &vaultdb_engine::MoveOptions::default(),
+    )
+    .unwrap();
+    let home = read(&t, "Home.md");
+    assert!(home.contains("owner: \"[[People/Beta]]\""), "{home}");
+    assert!(home.contains("or [[Projects/Beta]]."), "{home}");
+    assert!(home.contains("- [ ] call [[People/Beta]]"), "{home}");
+    assert_eq!(broken(&v), json!([]));
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT count(*) FROM links WHERE status = 'ambiguous' AND target LIKE '%Beta%'"
+        ),
+        json!([[0]])
+    );
+}
+
+#[test]
+fn links_that_cannot_be_rewritten_stop_the_move_unless_allowed() {
+    let (t, mut v) = vault("unfixed");
+    v.create(
+        "Escaped.md",
+        "---\nup: \"[[Ana\\u0020]]\"\n---\nAlso [[Ana]].\n",
+    )
+    .unwrap();
+    let before = files(&t.0);
+    let home = read(&t, "Home.md");
+    let opts = vaultdb_engine::MoveOptions::default();
+    let e = v
+        .move_path("People/Ana.md", "People/Ana B.md", None, &opts)
+        .unwrap_err();
+    let msg = e.to_string();
+    assert!(matches!(e, Error::LinksNotUpdated { .. }), "{msg}");
+    assert!(msg.contains("Escaped.md line 2"), "{msg}");
+    assert!(msg.contains("allow_unfixed_links"), "{msg}");
+    assert_eq!(files(&t.0), before);
+    assert_eq!(read(&t, "Home.md"), home);
+    let m = v
+        .move_path(
+            "People/Ana.md",
+            "People/Ana B.md",
+            None,
+            &vaultdb_engine::MoveOptions {
+                allow_unfixed_links: true,
+                ..opts
+            },
+        )
+        .unwrap();
+    assert_eq!(m.unfixed.len(), 1);
+    assert_eq!(
+        read(&t, "Escaped.md"),
+        "---\nup: \"[[Ana\\u0020]]\"\n---\nAlso [[Ana B]].\n"
+    );
+}
+
+#[test]
+fn deletes_go_to_the_trash_and_report_links_left_behind() {
+    let (t, mut v) = vault("delete");
+    let d = v.delete_path("Projects/Beta.md", None, false).unwrap();
+    assert_eq!(d.trash.as_deref(), Some(".trash/Projects/Beta.md"));
+    assert_eq!(d.linked_from, ["Home.md"]);
+    assert!(t.0.join(".trash/Projects/Beta.md").exists());
+    assert_eq!(
+        broken(&v),
+        json!([["Home.md", "Beta"]]),
+        "the link is left, now unresolved"
+    );
+    v.create("Projects/Beta.md", "again\n").unwrap();
+    let d = v.delete_path("Projects/Beta.md", None, false).unwrap();
+    assert_eq!(d.trash.as_deref(), Some(".trash/Projects/Beta 1.md"));
+    v.create("Projects/Beta.md", "third\n").unwrap();
+    let e = v
+        .delete_path("Projects/Beta.md", Some("blake3:stale"), true)
+        .unwrap_err();
+    assert!(matches!(e, Error::Conflict { .. }), "{e}");
+    let d = v.delete_path("Projects/Beta.md", None, true).unwrap();
+    assert_eq!(d.trash, None);
+    assert!(!t.0.join("Projects/Beta.md").exists());
+    assert!(matches!(
+        v.delete_path("Projects/Beta.md", None, true).unwrap_err(),
+        Error::NotFound(_)
+    ));
+}

@@ -70,8 +70,7 @@ fn relevant(ev: &Event, root: &Path, scan: &ScanOptions) -> bool {
         let rel = rel.to_string_lossy();
         let name = rel.rsplit('/').next().unwrap_or(&rel);
         // VaultDB's own temp files come and go with every write.
-        let ours = name.starts_with(".vaultdb-") && name.ends_with(".tmp");
-        !ours && scan.includes_path(&rel)
+        !vaultdb_core::is_temp(name) && scan.includes_path(&rel)
     })
 }
 

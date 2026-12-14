@@ -4,6 +4,8 @@
 //! - [`revision`]: content revisions (`blake3:<hex>`, D4).
 //! - [`body`]: targeted, self-checking edits of a note's body (§17).
 //! - [`links`]: resolve links against the vault's files (§14).
+//! - [`relink`]: rewrite a note's links when files move, checked by parsing
+//!   the result again (§14).
 //! - [`note`]: parse one Markdown note into properties (frontmatter, D1) and
 //!   structure (sections, links, tags, tasks) with line numbers (§9, §10, §14).
 //!
@@ -13,6 +15,7 @@ pub mod body;
 pub mod links;
 pub mod markdown;
 pub mod note;
+pub mod relink;
 pub mod revision;
 pub mod scan;
 
@@ -22,7 +25,7 @@ pub use note::{Link, LinkKind, Note, PropRow, Section, Tag, TagSource, Task, par
 pub use revision::{file_revision, revision};
 pub use scan::{
     DEFAULT_EXCLUDES, DEFAULT_INCLUDE_HIDDEN, FileEntry, OPS_DIR, Scan, ScanOptions,
-    is_conflict_copy, scan,
+    is_conflict_copy, is_temp, scan,
 };
 
 #[derive(Debug, thiserror::Error)]

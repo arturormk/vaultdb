@@ -9,13 +9,16 @@
 //!   write that did not happen is never reported as done (C14).
 
 mod grep;
+mod relocate;
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 pub use grep::{GrepHit, GrepOptions, GrepResult};
+pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
 use serde_json::Value as Json;
+pub use vaultdb_core::relink::Change as LinkChange;
 use vaultdb_index::{Index, Info, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
 
@@ -57,6 +60,17 @@ pub enum Error {
         /// Conflict copy holding the proposed content, if one was made.
         proposal: Option<String>,
     },
+    #[error(
+        "cannot move {path:?}: {} link(s) to it could not be rewritten exactly, so nothing was changed:\n{}\nChange or remove these links first (edit_body), or move anyway with allow_unfixed_links (they will then point nowhere).",
+        links.len(),
+        links.join("\n")
+    )]
+    LinksNotUpdated { path: String, links: Vec<String> },
+    #[error("{0}")]
+    Interrupted(String),
+    /// A request that cannot be done as asked; the message says why.
+    #[error("{0}")]
+    Refused(String),
     #[error("busy: {0}")]
     Busy(String),
     #[error("{path}: {source}")]
@@ -141,7 +155,16 @@ impl Vault {
     pub fn open(root: &Path, opts: Options) -> Result<Vault> {
         let index = Index::open(root, opts)?;
         let root = index.root().to_path_buf();
-        Ok(Vault { index, root })
+        let v = Vault { index, root };
+        // Put back what an interrupted change left, before anything reads
+        // the vault (if another process holds the lock, it does this itself).
+        let pending = vaultdb_write::txn::txn_dir(&v.root.join(".vaultdb"));
+        if std::fs::read_dir(&pending).is_ok_and(|mut d| d.next().is_some())
+            && let Ok(lock) = VaultLock::acquire(&v.root.join(".vaultdb"), Duration::ZERO)
+        {
+            relocate::recover(&v, &lock)?;
+        }
+        Ok(v)
     }
 
     pub fn root(&self) -> &Path {
@@ -256,14 +279,20 @@ impl Vault {
         Ok(full)
     }
 
+    /// Take the vault write lock, then finish or undo any change a stopped
+    /// VaultDB process left half done (spike 4's recovery).
     fn lock(&self) -> Result<VaultLock> {
-        VaultLock::acquire(&self.root.join(".vaultdb"), LOCK_TIMEOUT).map_err(|e| match e.kind() {
-            io::ErrorKind::WouldBlock => Error::Busy(e.to_string()),
-            _ => Error::Io {
-                path: ".vaultdb/locks/write.lock".into(),
-                source: e,
-            },
-        })
+        let lock = VaultLock::acquire(&self.root.join(".vaultdb"), LOCK_TIMEOUT).map_err(|e| {
+            match e.kind() {
+                io::ErrorKind::WouldBlock => Error::Busy(e.to_string()),
+                _ => Error::Io {
+                    path: ".vaultdb/locks/write.lock".into(),
+                    source: e,
+                },
+            }
+        })?;
+        relocate::recover(self, &lock)?;
+        Ok(lock)
     }
 
     fn rel_of(&self, p: &Path) -> String {
