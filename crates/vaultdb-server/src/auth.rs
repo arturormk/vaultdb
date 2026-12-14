@@ -89,6 +89,32 @@ pub fn load_or_create(vault_root: &Path, rotate: bool) -> io::Result<(String, Pa
     Ok((token, path))
 }
 
+/// Quote `s` for a POSIX shell, when it needs it.
+fn shell_quote(s: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=~".contains(c);
+    if !s.is_empty() && s.chars().all(safe) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// How to register the HTTP server with Claude Code and with Codex. The
+/// commands read the token from its file, so the token itself never appears
+/// in a log.
+pub fn client_help(mcp_url: &str, token_file: &Path) -> [String; 2] {
+    let token = format!("\"$(cat {})\"", shell_quote(&token_file.to_string_lossy()));
+    [
+        format!(
+            "Claude Code: claude mcp add --transport http vaultdb {mcp_url} --header \"Authorization: Bearer $(cat {})\"",
+            shell_quote(&token_file.to_string_lossy())
+        ),
+        format!(
+            "Codex: codex mcp add vaultdb --url {mcp_url} --bearer-token-env-var VAULTDB_TOKEN, then start codex with VAULTDB_TOKEN={token}"
+        ),
+    ]
+}
+
 /// Constant-time check of an `Authorization` header value.
 pub fn check(header: Option<&str>, token: &str) -> bool {
     let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
@@ -162,6 +188,28 @@ mod tests {
         assert!(load_or_create(&d, false).is_err());
         assert!(!d.join("elsewhere").exists());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn client_help_reads_the_token_file() {
+        let url = "http://127.0.0.1:8765/mcp";
+        let [claude, codex] = client_help(url, Path::new("/home/a/Notes/.vaultdb/server.token"));
+        assert_eq!(
+            claude,
+            "Claude Code: claude mcp add --transport http vaultdb http://127.0.0.1:8765/mcp \
+             --header \"Authorization: Bearer $(cat /home/a/Notes/.vaultdb/server.token)\""
+        );
+        assert_eq!(
+            codex,
+            "Codex: codex mcp add vaultdb --url http://127.0.0.1:8765/mcp --bearer-token-env-var \
+             VAULTDB_TOKEN, then start codex with VAULTDB_TOKEN=\"$(cat /home/a/Notes/.vaultdb/server.token)\""
+        );
+        // Paths with spaces or quotes stay one shell word.
+        let [claude, _] = client_help(url, Path::new("/home/a/My Vault's/.vaultdb/server.token"));
+        assert!(
+            claude.ends_with(r#"$(cat '/home/a/My Vault'\''s/.vaultdb/server.token')""#),
+            "{claude}"
+        );
     }
 
     #[test]

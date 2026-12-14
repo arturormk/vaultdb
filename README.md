@@ -54,6 +54,14 @@ so there is nothing else to install.
 
 ```sh
 git clone <this repository> vaultdb && cd vaultdb
+./quickstart.sh release     # builds, then offers to install `vaultdb` into ~/.cargo/bin
+./quickstart.sh debug       # a debug build in target/debug, nothing installed
+```
+
+`quickstart.sh` checks your Rust version first. Set `INSTALL_DIR` to install
+somewhere else. Or use cargo directly:
+
+```sh
 cargo install --path crates/vaultdb-cli     # installs `vaultdb` into ~/.cargo/bin
 # or, without installing:
 cargo build --release -p vaultdb-cli        # binary at target/release/vaultdb
@@ -308,6 +316,18 @@ claude mcp add vaultdb -- vaultdb -C /path/to/vault serve --stdio
 claude mcp add --transport http vaultdb http://127.0.0.1:8765/mcp \
     --header "Authorization: Bearer $(cat /path/to/vault/.vaultdb/server.token)"
 ```
+
+**Codex:**
+
+```sh
+codex mcp add vaultdb -- vaultdb -C /path/to/vault serve --stdio
+# or, with `vaultdb serve` already running (Codex reads the token when it starts):
+codex mcp add vaultdb --url http://127.0.0.1:8765/mcp --bearer-token-env-var VAULTDB_TOKEN
+VAULTDB_TOKEN="$(cat /path/to/vault/.vaultdb/server.token)" codex
+```
+
+`vaultdb serve` prints both HTTP commands at startup as `[help]` lines, with
+its real address and token path filled in.
 
 **Claude Desktop and other MCP clients**, in their JSON configuration:
 

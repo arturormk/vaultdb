@@ -97,13 +97,14 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
 
 /// Serve HTTP on a loopback address until the process is stopped.
 ///
-/// `token` is the bearer token every request must carry (see
-/// [`auth::load_or_create`]).
+/// `token` is the bearer token every request must carry, and `token_file`
+/// the file it was read from (see [`auth::load_or_create`]).
 pub async fn serve_http(
     handle: Handle,
     log: Log,
     addr: SocketAddr,
     token: String,
+    token_file: &Path,
 ) -> Result<(), BoxError> {
     if !addr.ip().is_loopback() {
         return Err(format!(
@@ -112,10 +113,17 @@ pub async fn serve_http(
         .into());
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
     log.line(&format!(
-        "[start] MCP at http://{0}/mcp, JSON API at http://{0}/api",
-        listener.local_addr()?
+        "[start] MCP at http://{bound}/mcp, JSON API at http://{bound}/api"
     ));
+    log.line(&format!(
+        "[start] HTTP clients must send `Authorization: Bearer <token>`; the token is in {}",
+        token_file.display()
+    ));
+    for line in auth::client_help(&format!("http://{bound}/mcp"), token_file) {
+        log.line(&format!("[help] {line}"));
+    }
     axum::serve(listener, router(handle, log.clone(), token))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

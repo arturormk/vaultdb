@@ -275,11 +275,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
             let root = cli.vault.canonicalize()?;
             let (token, file) = vaultdb_server::auth::load_or_create(&root, *rotate_token)?;
-            log.line(&format!(
-                "[start] HTTP clients must send `Authorization: Bearer <token>`; the token is in {}",
-                file.display()
-            ));
-            rt.block_on(vaultdb_server::serve_http(handle, log, addr, token))
+            rt.block_on(vaultdb_server::serve_http(handle, log, addr, token, &file))
                 .map_err(|e| e as Box<dyn std::error::Error>)?;
         }
         return Ok(ExitCode::SUCCESS);
