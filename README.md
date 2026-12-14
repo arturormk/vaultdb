@@ -123,7 +123,7 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 | `vaultdb query "<sql>" [--limit N] [--explain]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. |
 | `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
 | `vaultdb grep "<text>" [-E] [-s] [-w "<condition>"] [--context N] [--limit N]` | Lines of notes that contain the text exactly, ignoring case: `-E` for a regular expression, `-s` to match case. A fallback for what search cannot express; see [Grep](#grep). |
-| `vaultdb read <path> [--body]` | Print a file, or with `--body` only the text after its frontmatter. With `--format json`: path, revision, properties, `body_line`, and the content or body. |
+| `vaultdb read <path>... [--body]` | Print files, or with `--body` only the text after their frontmatter. Several files are separated by `==> path <==` lines. With `--format json`: path, revision, properties, `body_line`, and the content or body (for several paths, `{notes, errors}`). |
 
 ```text
 $ vaultdb query "SELECT path, line FROM links WHERE resolved = 'Projects/Alpha.md' AND path <> resolved"
@@ -415,6 +415,7 @@ its real address and token path filled in.
 | `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
 | `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
+| `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
 | `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |

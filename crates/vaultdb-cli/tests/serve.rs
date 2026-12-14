@@ -123,6 +123,7 @@ fn mcp_over_stdio() {
             "grep",
             "query",
             "read_note",
+            "read_notes",
             "replace_note",
             "search",
             "update_properties",
@@ -203,6 +204,46 @@ fn mcp_over_stdio() {
         err && msg.as_str().unwrap().contains("invalid regular expression"),
         "{msg}"
     );
+
+    // Several notes at once: in order, duplicates once, failures listed apart.
+    let (err, r) = s.call(
+        "read_notes",
+        json!({"paths": ["Projects/Beta.md", "Nope.md", "Projects/Alpha.md", "../x.md", "Projects/Beta.md"],
+               "part": "body"}),
+    );
+    assert!(!err, "{r}");
+    let got: Vec<&str> = r["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(got, ["Projects/Beta.md", "Projects/Alpha.md"]);
+    assert!(
+        r["notes"][1]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Alpha")
+    );
+    assert!(
+        r["notes"][0]["revision"]
+            .as_str()
+            .unwrap()
+            .starts_with("blake3:")
+    );
+    let errors: Vec<(&str, &str)> = r["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["path"].as_str().unwrap(), e["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        errors,
+        [("Nope.md", "not_found"), ("../x.md", "bad_request")]
+    );
+    let many: Vec<String> = (0..21).map(|i| format!("n{i}.md")).collect();
+    let (err, msg) = s.call("read_notes", json!({"paths": many}));
+    assert!(err && msg.as_str().unwrap().contains("at most 20"), "{msg}");
 
     // The body alone: everything after the frontmatter, even past a `---`
     // divider in the text (stripping it by hand is where clients go wrong).

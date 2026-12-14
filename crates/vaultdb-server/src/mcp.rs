@@ -16,7 +16,7 @@ VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a da
 The files are the data; there is no fixed schema: frontmatter properties are discovered as \
 they are used. Start with vault_info to see which properties, folders and tags exist. Use \
 query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
-read one note; grep only as a fallback, for regular expressions or exact punctuation. To see what a folder holds, query its notes with any summary-like property \
+read one note, read_notes for several at once; grep only as a fallback, for regular expressions or exact punctuation. To see what a folder holds, query its notes with any summary-like property \
 vault_info lists, e.g. SELECT path, summary FROM documents WHERE folder = 'Projects' OR folder LIKE \
 'Projects/%' ORDER BY folder, path. To change notes: update_properties (frontmatter only, nothing else in the \
 file changes), create_note, replace_note. Every change to an existing note needs the \
@@ -194,6 +194,23 @@ impl VaultMcp {
     ) -> Result<Json<ops::NoteOut>, String> {
         self.note("read_note", &ctx, &format!("{:?}", a.path));
         self.run("read_note", a, ops::read_note).await
+    }
+
+    #[tool(
+        description = "Read several notes in one call (at most 20 paths), each returned as \
+                       read_note returns it: properties, revision, and the whole content, or \
+                       with part \"body\" only the text after the frontmatter. Paths that \
+                       cannot be read are listed under `errors`; the others are still \
+                       returned. Use it to open the notes a search or query found.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_notes(
+        &self,
+        Parameters(a): Parameters<ops::ReadNotesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::NotesOut>, String> {
+        self.note("read_notes", &ctx, &format!("{:?}", a.paths));
+        self.run("read_notes", a, ops::read_notes).await
     }
 
     #[tool(

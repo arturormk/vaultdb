@@ -8,7 +8,7 @@ use serde_json::{Map, Value as Json};
 use vaultdb_engine::{Error, GrepOptions, Match, Op, Vault, Written, yaml_value};
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     BadRequest,
@@ -317,6 +317,71 @@ pub struct NoteOut {
     pub body_line: i64,
 }
 
+/// Most notes one read_notes call returns.
+pub const MAX_NOTES: usize = 20;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadNotesArgs {
+    /// Vault-relative paths, at most 20.
+    pub paths: Vec<String>,
+    /// "all" (default) or "body", as for read_note; applies to every note.
+    pub part: Option<Part>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadError {
+    pub path: String,
+    /// bad_request or not_found.
+    pub kind: Kind,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NotesOut {
+    /// The notes read, in the order asked, each as read_note returns it.
+    pub notes: Vec<NoteOut>,
+    /// Paths that could not be read, with why; the others are still returned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ReadError>,
+}
+
+pub fn read_notes(v: &mut Vault, a: ReadNotesArgs) -> Res<NotesOut> {
+    if a.paths.is_empty() {
+        return Err(bad("paths is empty"));
+    }
+    if a.paths.len() > MAX_NOTES {
+        return Err(bad(format!(
+            "at most {MAX_NOTES} paths per call ({} given)",
+            a.paths.len()
+        )));
+    }
+    let mut out = NotesOut {
+        notes: Vec::new(),
+        errors: Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for path in a.paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        match read_note(
+            v,
+            ReadArgs {
+                path: path.clone(),
+                part: a.part,
+            },
+        ) {
+            Ok(n) => out.notes.push(n),
+            Err(f) => out.errors.push(ReadError {
+                path,
+                kind: f.kind,
+                message: f.message,
+            }),
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
     let d = v.read(&a.path)?;
     let body = (a.part == Some(Part::Body)).then(|| d.body().to_string());
@@ -535,6 +600,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "search" => run(v, args, search),
         "grep" => run(v, args, grep),
         "read_note" => run(v, args, read_note),
+        "read_notes" => run(v, args, read_notes),
         "update_properties" => run(v, args, update_properties),
         "create_note" => run(v, args, create_note),
         "replace_note" => run(v, args, replace_note),
@@ -552,6 +618,7 @@ pub const OPERATIONS: &[&str] = &[
     "search",
     "grep",
     "read_note",
+    "read_notes",
     "update_properties",
     "create_note",
     "replace_note",

@@ -133,7 +133,10 @@ enum Cmd {
     Info,
     /// Print a file. With --format json: path, revision, properties and content.
     Read {
-        path: String,
+        /// One or more paths. With several, each file is printed after a
+        /// `==> path <==` line (JSON: {notes, errors}).
+        #[arg(required = true)]
+        paths: Vec<String>,
         /// Print only the text after the frontmatter.
         #[arg(long)]
         body: bool,
@@ -545,9 +548,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         Cmd::Serve { .. } => unreachable!("handled above"),
-        Cmd::Read { path, body } => {
-            let d = vault.read(&path)?;
-            if cli.format == Format::Json {
+        Cmd::Read { paths, body } => {
+            let as_json = |d: &vaultdb_engine::Document| {
                 let mut v = json!({ "path": d.path, "revision": d.revision, "fm_status": d.fm_status,
                                     "props": d.props, "body_line": d.body_line });
                 if body {
@@ -555,11 +557,51 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 } else {
                     v["content"] = json!(d.content);
                 }
-                writeln!(out, "{v}")?;
-            } else if body {
-                out.write_all(d.body().as_bytes())?;
-            } else {
-                out.write_all(d.content.as_bytes())?;
+                v
+            };
+            let text = |d: &vaultdb_engine::Document| {
+                if body {
+                    d.body().to_string()
+                } else {
+                    d.content.clone()
+                }
+            };
+            if let [path] = paths.as_slice() {
+                let d = vault.read(path)?;
+                if cli.format == Format::Json {
+                    writeln!(out, "{}", as_json(&d))?;
+                } else {
+                    out.write_all(text(&d).as_bytes())?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Several: read what can be read, report the rest, exit 2 if any failed.
+            let (mut notes, mut errors) = (Vec::new(), Vec::new());
+            for (i, path) in paths.iter().enumerate() {
+                match vault.read(path) {
+                    Ok(d) if cli.format == Format::Json => notes.push(as_json(&d)),
+                    Ok(d) => {
+                        if i > 0 {
+                            writeln!(out)?;
+                        }
+                        writeln!(out, "==> {} <==", safe(path))?;
+                        let t = text(&d);
+                        out.write_all(t.as_bytes())?;
+                        if !t.ends_with('\n') {
+                            writeln!(out)?;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("vaultdb: {}", safe(&e.to_string()));
+                        errors.push(json!({ "path": path, "message": e.to_string() }));
+                    }
+                }
+            }
+            if cli.format == Format::Json {
+                writeln!(out, "{}", json!({ "notes": notes, "errors": errors }))?;
+            }
+            if !errors.is_empty() {
+                return Ok(ExitCode::from(2));
             }
         }
         Cmd::Create {

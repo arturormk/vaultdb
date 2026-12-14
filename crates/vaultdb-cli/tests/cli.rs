@@ -246,6 +246,20 @@ fn read_and_write_commands() {
         "{body}"
     );
     assert_eq!(d["body_line"], 7);
+    // Several paths: headers between files; JSON {notes, errors}; exit 2 if any fail.
+    let o = vaultdb(&vault, &["read", "--body", note, "Projects/Beta.md"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = String::from_utf8(o.stdout).unwrap();
+    assert!(
+        text.starts_with("==> Projects/Alpha.md <==\n# Alpha"),
+        "{text}"
+    );
+    assert!(text.contains("\n\n==> Projects/Beta.md <==\n"), "{text}");
+    let o = vaultdb(&vault, &["--format", "json", "read", note, "Nope.md"]);
+    assert_eq!(o.status.code(), Some(2));
+    let r: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(r["notes"][0]["path"], note);
+    assert_eq!(r["errors"][0]["path"], "Nope.md");
 
     // Typed values: JSON when it parses, text otherwise.
     let w = json(&vaultdb(
