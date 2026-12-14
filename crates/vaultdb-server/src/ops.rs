@@ -264,6 +264,17 @@ pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
 pub struct ReadArgs {
     /// Vault-relative path, e.g. "Projects/Alpha.md".
     pub path: String,
+    /// "all" (default): the whole file, frontmatter included; use this before
+    /// replace_note. "body": only the text after the frontmatter (properties
+    /// come parsed anyway).
+    pub part: Option<Part>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Part {
+    All,
+    Body,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -275,18 +286,28 @@ pub struct NoteOut {
     pub frontmatter: String,
     /// Frontmatter properties; values are text as written.
     pub properties: Json,
-    /// The whole file, frontmatter included.
-    pub content: String,
+    /// The whole file, frontmatter included (part "all").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    /// The text after the frontmatter (part "body").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Line of the file where the body starts (1 when there is no frontmatter),
+    /// so line numbers from search map onto the body.
+    pub body_line: i64,
 }
 
 pub fn read_note(v: &mut Vault, a: ReadArgs) -> Res<NoteOut> {
     let d = v.read(&a.path)?;
+    let body = (a.part == Some(Part::Body)).then(|| d.body().to_string());
     Ok(NoteOut {
         path: d.path,
         revision: d.revision,
         frontmatter: d.fm_status.to_string(),
+        body_line: d.body_line as i64,
+        body,
+        content: (a.part != Some(Part::Body)).then_some(d.content),
         properties: d.props,
-        content: d.content,
     })
 }
 

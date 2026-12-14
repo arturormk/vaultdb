@@ -189,6 +189,13 @@ fn read_and_write_commands() {
     let d = json(&vaultdb(&vault, &["--format", "json", "read", note]));
     let rev = d["revision"].as_str().unwrap().to_string();
     assert_eq!(d["props"]["status"], "active");
+    let whole = std::fs::read_to_string(vault.join(note)).unwrap();
+    let body = String::from_utf8(vaultdb(&vault, &["read", "--body", note]).stdout).unwrap();
+    assert!(
+        body.starts_with("# Alpha") && whole.ends_with(&body),
+        "{body}"
+    );
+    assert_eq!(d["body_line"], 7);
 
     // Typed values: JSON when it parses, text otherwise.
     let w = json(&vaultdb(

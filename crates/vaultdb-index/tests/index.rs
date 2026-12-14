@@ -680,6 +680,18 @@ fn search_explains_an_empty_result_and_says_where_it_matched() {
             .contains("4K (1 note) AND zzqx (0 notes)")
     );
 
+    // The closest notes are ranked as `any` ranks them (by score), not by how
+    // many groups they match.
+    let any = ix
+        .search("4K resolution OR xrandr", None, 10, Match::Any)
+        .unwrap();
+    let paths =
+        |r: &vaultdb_index::SearchResult| r.hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>();
+    let partial = ix
+        .search("4K resolution OR xrandr", None, 10, Match::All)
+        .unwrap();
+    assert_eq!(paths(&partial), paths(&any));
+
     // `any`: no explanation needed; hits still list what they miss.
     let r = ix
         .search("4K resolution OR xrandr", None, 10, Match::Any)

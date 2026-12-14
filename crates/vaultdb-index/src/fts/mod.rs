@@ -4,7 +4,8 @@
 //! A query is an AND of groups; words joined by `OR` form one group (see
 //! [`syntax`]). When no note matches every group, the result explains why
 //! (how many notes match each group) and returns the closest notes instead,
-//! marked as partial, so an empty result is never silent.
+//! ranked as with [`Match::Any`] and marked as partial, so an empty result is
+//! never silent.
 
 pub mod analyzer;
 pub mod syntax;
@@ -146,18 +147,11 @@ pub fn search(
         if parsed.must.len() < 2 {
             Vec::new()
         } else {
-            let pool = s.rank(&syntax::to_fts5_boosted(&any), (limit * 5).clamp(50, 500))?;
-            let ids: Vec<i64> = pool.iter().map(|d| d.id).collect();
-            let mut hits_per_doc: HashMap<i64, usize> = HashMap::new();
-            for g in &groups {
-                for id in s.which(&syntax::to_fts5(g), &ids)? {
-                    *hits_per_doc.entry(id).or_default() += 1;
-                }
-            }
-            let mut pool = pool;
-            // Most groups first, then by score (pool is already in score order).
-            pool.sort_by_key(|d| std::cmp::Reverse(hits_per_doc.get(&d.id).copied().unwrap_or(0)));
-            pool.truncate(limit);
+            // Ranked as `match: any` ranks: by BM25, so a rare word counts
+            // for more than a common one, and a word in no note for nothing.
+            // (Ranking by the number of groups matched let notes with only
+            // common words outrank the relevant ones.)
+            let pool = s.rank(&syntax::to_fts5_boosted(&any), limit)?;
             result.partial = !pool.is_empty();
             pool
         }

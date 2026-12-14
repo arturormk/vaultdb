@@ -74,6 +74,18 @@ pub struct Document {
     /// Frontmatter properties (scalars as text), parsed from `content`.
     pub props: Json,
     pub fm_status: &'static str,
+    /// Byte offset of the body: the text after the frontmatter (0 when there is
+    /// none, or when it cannot be parsed).
+    pub body_start: usize,
+    /// 1-based line where the body starts.
+    pub body_line: usize,
+}
+
+impl Document {
+    /// The text after the frontmatter.
+    pub fn body(&self) -> &str {
+        &self.content[self.body_start..]
+    }
 }
 
 /// The result of a write that happened.
@@ -222,6 +234,8 @@ impl Vault {
             revision,
             props: note.props,
             fm_status: note.fm_status,
+            body_start: content.len() - note.body.len(),
+            body_line: note.body_line,
             content,
         })
     }

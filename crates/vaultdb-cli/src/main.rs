@@ -111,7 +111,12 @@ enum Cmd {
     /// Show the vault and index status.
     Info,
     /// Print a file. With --format json: path, revision, properties and content.
-    Read { path: String },
+    Read {
+        path: String,
+        /// Print only the text after the frontmatter.
+        #[arg(long)]
+        body: bool,
+    },
     /// Create a note that does not exist yet, with properties KEY=VALUE.
     Create {
         path: String,
@@ -453,12 +458,19 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             }
         }
         Cmd::Serve { .. } => unreachable!("handled above"),
-        Cmd::Read { path } => {
+        Cmd::Read { path, body } => {
             let d = vault.read(&path)?;
             if cli.format == Format::Json {
-                let v = json!({ "path": d.path, "revision": d.revision, "fm_status": d.fm_status,
-                                "props": d.props, "content": d.content });
+                let mut v = json!({ "path": d.path, "revision": d.revision, "fm_status": d.fm_status,
+                                    "props": d.props, "body_line": d.body_line });
+                if body {
+                    v["body"] = json!(d.body());
+                } else {
+                    v["content"] = json!(d.content);
+                }
                 writeln!(out, "{v}")?;
+            } else if body {
+                out.write_all(d.body().as_bytes())?;
             } else {
                 out.write_all(d.content.as_bytes())?;
             }

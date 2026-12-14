@@ -189,6 +189,21 @@ fn mcp_over_stdio() {
     );
     assert_eq!(r["hits"][0]["path"], "Projects/Alpha.md");
 
+    // The body alone: everything after the frontmatter, even past a `---`
+    // divider in the text (stripping it by hand is where clients go wrong).
+    let divided = "---\ntype: howto\n---\n# Steps\n\nFirst.\n\n---\n\nThen cvt.\n";
+    std::fs::write(vault.join("Divided.md"), divided).unwrap();
+    let (err, r) = s.call("read_note", json!({"path": "Divided.md", "part": "body"}));
+    assert!(!err, "{r}");
+    assert_eq!(r["body"], "# Steps\n\nFirst.\n\n---\n\nThen cvt.\n");
+    assert_eq!((r["body_line"].as_i64(), r.get("content")), (Some(4), None));
+    assert_eq!(r["properties"]["type"], "howto");
+    let (_, r) = s.call("read_note", json!({"path": "Divided.md"}));
+    assert_eq!(
+        (r["content"].as_str(), r.get("body")),
+        (Some(divided), None)
+    );
+
     // Verified property update: typed values, only those lines change.
     let path = "Projects/Alpha.md";
     let before = std::fs::read_to_string(vault.join(path)).unwrap();

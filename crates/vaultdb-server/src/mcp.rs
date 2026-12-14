@@ -152,7 +152,10 @@ impl VaultMcp {
     #[tool(
         description = "Read one note (or any text file of the vault): its full content, \
                        frontmatter included, its properties, and its revision. Keep the \
-                       revision to change the note.",
+                       revision to change the note. With part \"body\", returns only the \
+                       text after the frontmatter (as `body`) instead of `content`: never \
+                       strip the frontmatter yourself, since a note's text can contain `---` \
+                       lines too. Read the whole note before replace_note.",
         annotations(read_only_hint = true)
     )]
     async fn read_note(

@@ -122,7 +122,7 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 | `vaultdb info` | Vault and index status: files, notes, frontmatter errors, links, unresolved links, conflict copies. |
 | `vaultdb query "<sql>" [--limit N] [--explain]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. |
 | `vaultdb search "<words>" [-w "<condition>"] [--limit N]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
-| `vaultdb read <path>` | Print a file. With `--format json`: path, revision, properties and content. |
+| `vaultdb read <path> [--body]` | Print a file, or with `--body` only the text after its frontmatter. With `--format json`: path, revision, properties, `body_line`, and the content or body. |
 
 ```text
 $ vaultdb query "SELECT path, line FROM links WHERE resolved = 'Projects/Alpha.md' AND path <> resolved"
@@ -268,8 +268,9 @@ Monitors/Force video mode.md:6-8 § Steps  (in text; missing 4K)
     Run [xrandr] to set the [resolution].
 ```
 
-- It says how many notes match each group, then lists the closest notes, each
-  with the groups it misses. The exit code is 1, as for no match at all.
+- It says how many notes match each group, then lists the closest notes,
+  ranked as `--any` ranks them, each with the groups it misses. The exit code
+  is 1, as for no match at all.
 - Every hit says where it matched: `title`, `properties.<key>` or `text`. A
   title or property match takes its snippet from there.
 
@@ -372,7 +373,7 @@ its real address and token path filled in.
 | `vault_info` | read | Note count, folders, every frontmatter property with how often it is used, its kinds and common values, common tags, unresolved links, conflict copies. Agents should call this first. |
 | `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
-| `read_note` | read | A file's content, properties and revision. |
+| `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
 | `replace_note` | write | `path`, `content`, `expected_revision`. |
