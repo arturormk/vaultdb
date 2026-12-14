@@ -1,0 +1,547 @@
+//! VaultDB's derived index (C1): a SQLite file, by default
+//! `<vault>/.vaultdb/index.sqlite`, rebuilt from the vault at any time.
+//!
+//! - [`Index::open`] creates it, or deletes and recreates it when the schema or
+//!   the analyzer changed (a stale index is never reused).
+//! - [`Index::sync`] brings it up to date incrementally: unchanged size and
+//!   mtime skip a file; otherwise its revision decides; removed files go.
+//! - [`Index::query`] runs VaultDB SQL (D2), read-only.
+//! - [`Index::search`] runs full-text search (D3).
+
+pub mod fts;
+pub mod schema;
+pub mod sql;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
+use serde_json::Value as Json;
+use vaultdb_core::{FileEntry, Resolver, ScanOptions, is_conflict_copy, parse_note, revision};
+
+pub use fts::Hit;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Core(#[from] vaultdb_core::Error),
+    #[error("index database: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("{path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("query: {0}")]
+    Query(String),
+    #[error("search: {0}")]
+    Search(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |source| Error::Io {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Index file; default `<vault>/.vaultdb/index.sqlite`.
+    pub index_path: Option<PathBuf>,
+    pub scan: ScanOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SyncReport {
+    pub files: usize,
+    pub documents: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    /// Changed mtime but identical content.
+    pub touched: usize,
+    pub errors: Vec<String>,
+    pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Json>>,
+    /// More rows existed than the limit.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Info {
+    pub vault: PathBuf,
+    pub index: PathBuf,
+    pub schema: String,
+    pub analyzer: String,
+    pub files: i64,
+    pub documents: i64,
+    pub fm_errors: i64,
+    pub links: i64,
+    pub unresolved_links: i64,
+    pub conflicts: i64,
+    pub last_sync: Option<String>,
+}
+
+pub struct Index {
+    conn: Connection,
+    root: PathBuf,
+    path: PathBuf,
+    opts: Options,
+    /// Set when `open` had to create the index from scratch.
+    pub rebuilt: bool,
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
+    )?;
+    fts::tokenizer::register(&conn).map_err(Error::Search)?;
+    sql::register(&conn)?;
+    Ok(conn)
+}
+
+fn meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .ok()
+}
+
+fn json_of(conn: &Connection, v: ValueRef) -> Json {
+    match v {
+        ValueRef::Null => Json::Null,
+        ValueRef::Integer(i) => Json::from(i),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f).map_or(Json::Null, Json::Number),
+        ValueRef::Text(t) => Json::String(String::from_utf8_lossy(t).into_owned()),
+        // Properties are stored as JSONB: give them back as JSON.
+        ValueRef::Blob(b) => conn
+            .query_row("SELECT json(?1)", [b], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| Json::String(format!("<{} bytes>", b.len()))),
+    }
+}
+
+impl Index {
+    /// Open (or create) the index of the vault at `root`.
+    pub fn open(root: &Path, opts: Options) -> Result<Index> {
+        let root = root.canonicalize().map_err(io(root))?;
+        if !root.is_dir() {
+            return Err(vaultdb_core::Error::NotADirectory(root.display().to_string()).into());
+        }
+        let path = opts
+            .index_path
+            .clone()
+            .unwrap_or_else(|| root.join(".vaultdb").join("index.sqlite"));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io(dir))?;
+        }
+        let mut conn = connect(&path)?;
+        let has_meta: bool = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'meta'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? > 0;
+        let current = has_meta
+            && meta(&conn, "schema").as_deref() == Some(schema::VERSION)
+            && meta(&conn, "analyzer") == Some(schema::analyzer_version());
+        let mut rebuilt = false;
+        if !current {
+            // Disposable (C1): start over rather than migrate.
+            drop(conn);
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let p = PathBuf::from(format!("{}{suffix}", path.display()));
+                if p.exists() {
+                    std::fs::remove_file(&p).map_err(io(&p))?;
+                }
+            }
+            conn = connect(&path)?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(schema::SCHEMA)?;
+            tx.execute(
+                "INSERT INTO meta VALUES ('schema', ?1), ('analyzer', ?2), ('vault', ?3)",
+                params![
+                    schema::VERSION,
+                    schema::analyzer_version(),
+                    root.display().to_string()
+                ],
+            )?;
+            tx.commit()?;
+            rebuilt = true;
+        }
+        Ok(Index {
+            conn,
+            root,
+            path,
+            opts,
+            rebuilt,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Vault-relative paths of the index's own files, if it lives in the vault.
+    fn own_files(&self) -> HashSet<String> {
+        let mut s = HashSet::new();
+        let dir = self.path.parent().and_then(|d| d.canonicalize().ok());
+        if let (Some(dir), Some(name)) = (dir, self.path.file_name())
+            && let Ok(rel) = dir.join(name).strip_prefix(&self.root)
+        {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                s.insert(format!("{rel}{suffix}"));
+            }
+        }
+        s
+    }
+
+    /// Bring the index up to date with the vault. With `full`, every file is
+    /// hashed even when its size and mtime are unchanged.
+    pub fn sync(&mut self, full: bool) -> Result<SyncReport> {
+        let t0 = Instant::now();
+        let scan = vaultdb_core::scan(&self.root, &self.opts.scan)?;
+        let own = self.own_files();
+        let files: Vec<FileEntry> = scan
+            .files
+            .into_iter()
+            .filter(|f| !own.contains(&f.path))
+            .collect();
+        let mut report = SyncReport {
+            errors: scan.errors,
+            ..Default::default()
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let known: HashMap<String, (i64, i64, String)> = {
+            let mut st = tx.prepare("SELECT path, size, mtime_ns, revision FROM files_t")?;
+            st.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
+        let present: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let paths_changed = files.iter().any(|f| !known.contains_key(&f.path))
+            || known.keys().any(|p| !present.contains(p.as_str()));
+
+        // Removed files.
+        for p in known.keys().filter(|p| !present.contains(p.as_str())) {
+            delete_document(&tx, p)?;
+            tx.execute("DELETE FROM files_t WHERE path = ?1", [p])?;
+            report.removed += 1;
+        }
+
+        let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
+        let mut reindexed: HashSet<String> = HashSet::new();
+        for f in &files {
+            let old = known.get(&f.path);
+            if !full
+                && old
+                    .is_some_and(|(size, mtime, _)| *size == f.size as i64 && *mtime == f.mtime_ns)
+            {
+                continue;
+            }
+            let abs = self.root.join(&f.path);
+            let doc = f.is_markdown() && !is_conflict_copy(&f.path);
+            // Markdown is read whole (it is parsed anyway); other files streamed.
+            let (rev, content) = if doc {
+                match std::fs::read(&abs) {
+                    Ok(bytes) => (revision(&bytes), Some(bytes)),
+                    Err(e) => {
+                        report.errors.push(format!("{}: {e}", f.path));
+                        continue;
+                    }
+                }
+            } else {
+                match vaultdb_core::file_revision(&abs) {
+                    Ok(r) => (r, None),
+                    Err(e) => {
+                        report.errors.push(e.to_string());
+                        continue;
+                    }
+                }
+            };
+            let (folder, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+            let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_lowercase();
+            tx.execute(
+                "INSERT INTO files_t VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(path) DO UPDATE SET size = ?5, mtime_ns = ?6, revision = ?7",
+                params![f.path, folder, name, ext, f.size as i64, f.mtime_ns, rev],
+            )?;
+            if old.is_some_and(|(_, _, r)| *r == rev) {
+                report.touched += 1;
+                continue;
+            }
+            if old.is_some() {
+                report.updated += 1;
+            } else {
+                report.added += 1;
+            }
+            if let Some(bytes) = content {
+                let text = String::from_utf8_lossy(&bytes);
+                index_document(&tx, &f.path, folder, name, &text, &resolver)?;
+                reindexed.insert(f.path.clone());
+            }
+        }
+
+        // Adding, removing or renaming a file can change how any link resolves.
+        if paths_changed {
+            resolve_links(&tx, &resolver, &reindexed)?;
+        }
+        tx.execute(
+            "INSERT INTO meta VALUES ('last_sync', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        report.files = files.len();
+        report.documents = tx.query_row("SELECT count(*) FROM documents_t", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+        tx.commit()?;
+        report.elapsed_ms = t0.elapsed().as_millis();
+        Ok(report)
+    }
+
+    /// Run a VaultDB SQL query (read-only), returning at most `limit` rows.
+    pub fn query(&self, vaultdb_sql: &str, limit: usize) -> Result<QueryResult> {
+        let sql = sql::rewrite(vaultdb_sql).map_err(Error::Query)?;
+        let mut st = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| Error::Query(e.to_string()))?;
+        if !st.readonly() {
+            return Err(Error::Query("only read-only queries are allowed".into()));
+        }
+        let columns: Vec<String> = st.column_names().map(String::from).collect();
+        let n = columns.len();
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        let mut it = st.query([]).map_err(|e| Error::Query(e.to_string()))?;
+        while let Some(r) = it.next().map_err(|e| Error::Query(e.to_string()))? {
+            if rows.len() == limit {
+                truncated = true;
+                break;
+            }
+            rows.push(
+                (0..n)
+                    .map(|i| r.get_ref(i).map_or(Json::Null, |v| json_of(&self.conn, v)))
+                    .collect(),
+            );
+        }
+        Ok(QueryResult {
+            columns,
+            rows,
+            truncated,
+        })
+    }
+
+    /// The SQL a VaultDB query becomes (for `--explain`).
+    pub fn rewrite(&self, vaultdb_sql: &str) -> Result<String> {
+        sql::rewrite(vaultdb_sql).map_err(Error::Query)
+    }
+
+    /// Full-text search. `filter` is a VaultDB SQL condition on documents,
+    /// e.g. `type = 'essay' AND folder = 'essays'`.
+    pub fn search(&self, query: &str, filter: Option<&str>, limit: usize) -> Result<Vec<Hit>> {
+        let restrict = match filter {
+            Some(f) => Some(
+                sql::rewrite(&format!("SELECT path FROM documents WHERE {f}"))
+                    .map_err(Error::Query)?,
+            ),
+            None => None,
+        };
+        fts::search(&self.conn, query, restrict.as_deref(), limit).map_err(Error::Search)
+    }
+
+    pub fn info(&self) -> Result<Info> {
+        let count = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0));
+        Ok(Info {
+            vault: self.root.clone(),
+            index: self.path.clone(),
+            schema: meta(&self.conn, "schema").unwrap_or_default(),
+            analyzer: meta(&self.conn, "analyzer").unwrap_or_default(),
+            files: count("SELECT count(*) FROM files_t")?,
+            documents: count("SELECT count(*) FROM documents_t")?,
+            fm_errors: count("SELECT count(*) FROM documents_t WHERE fm_status = 'error'")?,
+            links: count("SELECT count(*) FROM link_rows WHERE external = 0")?,
+            unresolved_links: count(
+                "SELECT count(*) FROM link_rows WHERE status IN ('unresolved', 'ambiguous')",
+            )?,
+            conflicts: count("SELECT count(*) FROM conflicts")?,
+            last_sync: self
+                .conn
+                .query_row("SELECT value FROM meta WHERE key = 'last_sync'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+        })
+    }
+}
+
+fn delete_document(tx: &Connection, path: &str) -> Result<()> {
+    let id: Option<i64> = tx
+        .query_row("SELECT id FROM documents_t WHERE path = ?1", [path], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let Some(id) = id else { return Ok(()) };
+    tx.execute("DELETE FROM docs_fts WHERE rowid = ?1", [id])?;
+    tx.execute(
+        "DELETE FROM sections_fts WHERE rowid IN (SELECT id FROM sections_t WHERE doc_id = ?1)",
+        [id],
+    )?;
+    for t in [
+        "property_rows",
+        "sections_t",
+        "link_rows",
+        "tag_rows",
+        "task_rows",
+    ] {
+        tx.execute(&format!("DELETE FROM {t} WHERE doc_id = ?1"), [id])?;
+    }
+    tx.execute("DELETE FROM documents_t WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+fn index_document(
+    tx: &Connection,
+    path: &str,
+    folder: &str,
+    name: &str,
+    text: &str,
+    resolver: &Resolver,
+) -> Result<()> {
+    delete_document(tx, path)?;
+    let note = parse_note(text);
+    let basename = name.rsplit_once('.').map_or(name, |(b, _)| b);
+    tx.execute(
+        "INSERT INTO documents_t (path, folder, basename, fm_status, fm_error, props, body_line, lines)
+         VALUES (?1, ?2, ?3, ?4, ?5, jsonb(?6), ?7, ?8)",
+        params![path, folder, basename, note.fm_status, note.fm_error, note.props.to_string(), note.body_line as i64, note.lines as i64],
+    )?;
+    let id = tx.last_insert_rowid();
+    {
+        let mut st = tx.prepare_cached("INSERT INTO property_rows VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        for r in &note.prop_rows {
+            st.execute(params![id, r.key, r.idx, r.value, r.kind])?;
+        }
+        let mut st = tx.prepare_cached(
+            "INSERT INTO sections_t (doc_id, heading, level, line_start, line_end) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        let mut fts = tx.prepare_cached(
+            "INSERT INTO sections_fts (rowid, heading, body) VALUES (?1, ?2, ?3)",
+        )?;
+        for s in &note.sections {
+            st.execute(params![
+                id,
+                s.heading,
+                s.level,
+                s.line_start as i64,
+                s.line_end as i64
+            ])?;
+            fts.execute(params![tx.last_insert_rowid(), s.heading, s.text])?;
+        }
+        let mut st = tx.prepare_cached(
+            "INSERT INTO link_rows (doc_id, line, kind, embed, target, subpath, display, external, resolved, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for l in &note.links {
+            let res = resolver.resolve(path, l);
+            st.execute(params![
+                id,
+                l.line as i64,
+                l.kind.as_str(),
+                l.embed,
+                l.target,
+                l.subpath,
+                l.display,
+                l.external,
+                res.path(),
+                res.status()
+            ])?;
+        }
+        let mut st = tx.prepare_cached("INSERT INTO tag_rows VALUES (?1, ?2, ?3, ?4)")?;
+        for t in &note.tags {
+            let src = match t.source {
+                vaultdb_core::TagSource::Frontmatter => "frontmatter",
+                vaultdb_core::TagSource::Inline => "inline",
+            };
+            st.execute(params![id, t.tag, src, t.line as i64])?;
+        }
+        let mut st = tx.prepare_cached("INSERT INTO task_rows VALUES (?1, ?2, ?3, ?4)")?;
+        for t in &note.tasks {
+            st.execute(params![id, t.line as i64, t.status.to_string(), t.text])?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO docs_fts (rowid, title, props, body) VALUES (?1, ?2, ?3, ?4)",
+        params![id, basename, note.props_text, note.body],
+    )?;
+    Ok(())
+}
+
+/// id, source path, kind, target, subpath, embed, external
+type LinkRow = (i64, String, String, String, Option<String>, bool, bool);
+
+/// Re-resolve the links of every document not just indexed.
+fn resolve_links(tx: &Connection, resolver: &Resolver, fresh: &HashSet<String>) -> Result<()> {
+    let rows: Vec<LinkRow> = {
+        let mut st = tx.prepare(
+            "SELECT l.id, d.path, l.kind, l.target, l.subpath, l.embed, l.external
+             FROM link_rows l JOIN documents_t d ON d.id = l.doc_id",
+        )?;
+        st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<std::result::Result<_, _>>()?
+    };
+    let mut up =
+        tx.prepare_cached("UPDATE link_rows SET resolved = ?2, status = ?3 WHERE id = ?1")?;
+    for (id, path, kind, target, subpath, embed, external) in rows {
+        if fresh.contains(&path) {
+            continue;
+        }
+        let kind = match kind.as_str() {
+            "wikilink" => vaultdb_core::LinkKind::Wikilink,
+            "property" => vaultdb_core::LinkKind::Property,
+            _ => vaultdb_core::LinkKind::Markdown,
+        };
+        let link = vaultdb_core::Link {
+            line: 0,
+            kind,
+            embed,
+            target,
+            subpath,
+            display: None,
+            external,
+        };
+        let res = resolver.resolve(&path, &link);
+        up.execute(params![id, res.path(), res.status()])?;
+    }
+    Ok(())
+}

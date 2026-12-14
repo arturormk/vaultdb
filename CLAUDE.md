@@ -3,7 +3,7 @@
 Filesystem-native, Markdown-backed database service over an Obsidian-compatible vault.
 Core principle: **the vault is the database; everything else is derived infrastructure.**
 
-Project status: early design and spikes. The proposed stack is a Rust core
+Project status: spikes done; first core slice (read side: index, query, search) built. The proposed stack is a Rust core
 (`docs/CHOOSING-TECH-STACK.md`); see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5.
 
 ## Design documents
@@ -54,6 +54,15 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 
 - `crates/vaultdb-frontmatter/`: lossless frontmatter parsing and self-verifying
   surgical edits (spike 1).
+- `crates/vaultdb-core/`: vault scan, blake3 revisions, note parsing
+  (properties, sections, links, tags, tasks with line numbers), link resolution.
+- `crates/vaultdb-index/`: the disposable SQLite index in `<vault>/.vaultdb/`
+  (D6): incremental sync, VaultDB SQL (ported from query-lab), full-text search
+  (ported from fts-lab). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
+  and must match the views in `src/schema.rs`; bump `schema::VERSION` when
+  either changes.
+- `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`
+  (`-C <vault>`, `--format json`).
 - `tools/`: experiment tools that are kept. Each tool has a README.
   - `tools/fm-lab`: randomized frontmatter-edit torture, plus `oracle.py`
     cross-check with ruamel.yaml (spike 1).
@@ -71,7 +80,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
     with the official Python SDK (spike 5).
   - `query-lab` and `write-lab` also build as libraries, so later spikes reuse
     the engine and the verified writes instead of copying them.
-- `tests/fixtures/`: committed fixture vaults with hard cases.
+- `tests/fixtures/`: committed fixture vaults with hard cases. Tests copy them
+  to a temp folder before indexing, so no `.vaultdb/` is written into them.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
 Python helpers run with `uv run --no-project --with <deps> python -I <script>`.

@@ -1,0 +1,14 @@
+[package]
+name = "vaultdb-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "VaultDB core: vault scanning, revisions, and parsing notes (frontmatter and Markdown structure)."
+
+[dependencies]
+blake3 = "1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+vaultdb-frontmatter = { version = "0.1.0", path = "../vaultdb-frontmatter" }
