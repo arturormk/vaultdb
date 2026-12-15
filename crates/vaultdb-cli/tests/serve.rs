@@ -126,6 +126,7 @@ fn mcp_over_stdio() {
             "grep",
             "move_note",
             "query",
+            "read_file",
             "read_note",
             "read_notes",
             "replace_file",
@@ -136,8 +137,9 @@ fn mcp_over_stdio() {
         ]
     );
     for t in tools["tools"].as_array().unwrap() {
+        // read_file returns the image itself (MCP image content), not JSON.
         assert!(
-            t["outputSchema"].is_object(),
+            t["name"] == "read_file" || t["outputSchema"].is_object(),
             "{} has no output schema",
             t["name"]
         );
@@ -727,4 +729,205 @@ impl Drop for KillOnDrop {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// A raw HTTP request; the response's status, headers (names lowercased) and
+/// body as bytes.
+fn http_bytes(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    c.write_all(req.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    c.read_to_end(&mut resp).unwrap();
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(resp[..split].to_vec()).unwrap();
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    (status, headers, resp[split + 4..].to_vec())
+}
+
+fn header<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    h.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn photo(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+    });
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn files_and_scaled_images_over_http_and_mcp() {
+    let vault = vault_copy("files");
+    let big = photo(1600, 1200);
+    std::fs::write(vault.join("assets/my photo.jpg"), &big).unwrap();
+    std::fs::write(vault.join("assets/page.html"), "<script>alert(1)</script>").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _server = KillOnDrop(
+        Command::new(BIN)
+            .arg("-C")
+            .arg(&vault)
+            .args(["serve", "--port", &port.to_string()])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            TcpStream::connect(("127.0.0.1", port)).is_ok()
+        }),
+        "server did not start"
+    );
+    let token = std::fs::read_to_string(vault.join(".vaultdb/server.token")).unwrap();
+    let bearer = format!("Bearer {}", token.trim());
+    let auth = [("Authorization", bearer.as_str())];
+    let get = |path: &str| http_bytes(port, path, &auth);
+
+    // No token: 401, as on every route.
+    assert_eq!(http_bytes(port, "/files/Home.md", &[]).0, 401);
+
+    // A note, byte for byte, with its revision as the ETag.
+    let (s, h, body) = get("/files/Projects/Alpha.md");
+    assert_eq!(s, 200);
+    assert_eq!(
+        body,
+        std::fs::read(vault.join("Projects/Alpha.md")).unwrap()
+    );
+    assert_eq!(
+        header(&h, "content-type"),
+        Some("text/markdown; charset=utf-8")
+    );
+    let rev = header(&h, "x-vaultdb-revision").unwrap().to_string();
+    assert_eq!(header(&h, "etag").unwrap(), format!("\"{rev}\""));
+    assert_eq!(header(&h, "cache-control"), Some("private, no-cache"));
+    assert_eq!(header(&h, "x-content-type-options"), Some("nosniff"));
+    assert!(
+        header(&h, "content-security-policy")
+            .unwrap()
+            .contains("sandbox")
+    );
+
+    // Revalidation, and reads pinned to a revision.
+    let etag = format!("\"{rev}\"");
+    let (s, _, body) = http_bytes(
+        port,
+        "/files/Projects/Alpha.md",
+        &[auth[0], ("If-None-Match", &etag)],
+    );
+    assert_eq!((s, body.len()), (304, 0));
+    let (s, h, _) = get(&format!("/files/Projects/Alpha.md?rev={rev}"));
+    assert_eq!(s, 200);
+    assert!(header(&h, "cache-control").unwrap().contains("immutable"));
+    let (s, _, body) = get("/files/Projects/Alpha.md?rev=blake3:00");
+    assert_eq!(s, 409, "{}", String::from_utf8_lossy(&body));
+
+    // An image with a space in its name: original, then scaled.
+    let (s, h, body) = get("/files/assets/my%20photo.jpg");
+    assert_eq!((s, header(&h, "content-type")), (200, Some("image/jpeg")));
+    assert_eq!(body, big);
+    assert_eq!(header(&h, "x-vaultdb-scaled"), None);
+    let (s, h, body) = get("/files/assets/my%20photo.jpg?size=300");
+    assert_eq!(s, 200);
+    assert_eq!(header(&h, "x-vaultdb-scaled"), Some("true"));
+    let img = image::load_from_memory(&body).unwrap();
+    assert_eq!((img.width(), img.height()), (512, 384));
+    let photo_rev = header(&h, "x-vaultdb-revision").unwrap().to_string();
+    assert_eq!(header(&h, "etag").unwrap(), format!("\"{photo_rev}@512\""));
+    // An image that already fits, and a file that is not an image.
+    let (s, h, _) = get("/files/assets/my%20photo.jpg?size=2048");
+    assert_eq!((s, header(&h, "x-vaultdb-scaled")), (200, Some("false")));
+    let (s, h, _) = get("/files/assets/diagram.svg?size=128");
+    assert_eq!((s, header(&h, "x-vaultdb-scaled")), (200, Some("false")));
+    assert_eq!(header(&h, "content-type"), Some("image/svg+xml"));
+    assert_eq!(get("/files/assets/my%20photo.jpg?size=0").0, 400);
+    assert_eq!(get("/files/assets/my%20photo.jpg?size=big").0, 400);
+
+    // HTML is a download, never a page on the server's origin.
+    let (_, h, _) = get("/files/assets/page.html");
+    assert_eq!(header(&h, "content-disposition"), Some("attachment"));
+
+    // Only files of the vault: never VaultDB's own files, hidden folders or
+    // anything outside.
+    for (path, want) in [
+        ("/files/.vaultdb/server.token", 400),
+        ("/files/.vaultdb/index.sqlite", 400),
+        ("/files/.obsidian/app.json", 400),
+        ("/files/%2e%2e/%2e%2e/etc/passwd", 400),
+        ("/files/Projects/..%2f..%2fetc/passwd", 400),
+        ("/files/Projects", 400),
+        ("/files/Nope.png", 404),
+    ] {
+        let (s, _, body) = get(path);
+        assert_eq!(s, want, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+
+    // The JSON API's read_file: base64 of the scaled image.
+    let (s, body) = http(
+        port,
+        "POST",
+        "/api/read_file",
+        &format!("127.0.0.1:{port}"),
+        &[("Content-Type", "application/json"), auth[0]],
+        r#"{"path": "assets/my photo.jpg", "size": 256}"#,
+    );
+    assert_eq!(s, 200, "{body}");
+    let r: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (r["width"].clone(), r["height"].clone(), r["scaled"].clone()),
+        (json!(256), json!(192), json!(true))
+    );
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(r["content_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 256);
+
+    // MCP's read_file: the image itself, then its details.
+    let mut m = Mcp::start(&vault);
+    let r = m.request(
+        "tools/call",
+        json!({"name": "read_file", "arguments": {"path": "assets/my photo.jpg", "size": 128}}),
+    );
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(r["content"][0]["type"], "image");
+    assert_eq!(r["content"][0]["mimeType"], "image/jpeg");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(r["content"][0]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 128);
+    let details: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(details["revision"], photo_rev.as_str());
+    assert!(details.get("content_base64").is_none());
+    let (err, msg) = m.call("read_file", json!({"path": "assets/diagram.svg"}));
+    assert!(err && msg.as_str().unwrap().contains("read_note"), "{msg}");
+    let _ = std::fs::remove_dir_all(&vault);
 }

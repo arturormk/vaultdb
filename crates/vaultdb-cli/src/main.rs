@@ -331,7 +331,9 @@ fn main() -> ExitCode {
             let conflict = e.downcast_ref::<EngineError>().is_some_and(|e| {
                 matches!(
                     e,
-                    EngineError::Conflict { .. } | EngineError::Interrupted(_)
+                    EngineError::Conflict { .. }
+                        | EngineError::Changed { .. }
+                        | EngineError::Interrupted(_)
                 )
             });
             ExitCode::from(if conflict { 3 } else { 2 })

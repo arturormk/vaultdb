@@ -69,9 +69,11 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 - `crates/vaultdb-engine/`: the one API over index and writes that every
   interface uses (C19, D8); path checks for writes live here; moves and
   deletes in `src/relocate.rs`; attachments (exact paths, type checks,
-  embed, replace) in `src/attach.rs`.
+  embed, replace) in `src/attach.rs`; files as bytes and scaled images
+  (cached in `.vaultdb/thumbs/`, D22) in `src/media.rs`.
 - `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
-  JSON API (`POST /api/<operation>`), both over `src/ops.rs`; the file watcher
+  JSON API (`POST /api/<operation>`), both over `src/ops.rs`, and
+  `GET /files/<path>` (bytes, scaled images; `src/files.rs`); the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,

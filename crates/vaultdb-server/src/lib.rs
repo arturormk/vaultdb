@@ -3,6 +3,7 @@
 //! - MCP over stdio ([`serve_stdio`]) or streamable HTTP at `/mcp`;
 //! - a JSON API at `POST /api/<operation>` with the same operations and
 //!   arguments as the MCP tools ([`ops`]);
+//! - `GET /files/<path>`: a file's bytes, or a scaled image ([`files`]);
 //! - a file watcher keeping the index current ([`watch`]).
 //!
 //! HTTP listens on loopback only, refuses requests whose `Host` (or `Origin`)
@@ -11,6 +12,7 @@
 
 pub mod auth;
 pub mod core;
+mod files;
 pub mod log;
 pub mod mcp;
 pub mod ops;
@@ -82,6 +84,7 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
     axum::Router::new()
         .route("/api", get(api_list))
         .route("/api/{op}", post(api_call))
+        .route("/files/{*path}", get(files::get_file))
         .with_state(Api {
             core: handle,
             log: log.clone(),
@@ -139,7 +142,7 @@ pub async fn serve_http(
 }
 
 #[derive(Clone)]
-struct Api {
+pub(crate) struct Api {
     core: Handle,
     log: Log,
 }
@@ -157,20 +160,66 @@ async fn api_call(
 ) -> Response {
     let args = body.map(|b| b.0).unwrap_or_else(|| serde_json::json!({}));
     api.log.line(&format!("[api] {op}"));
-    let result = api.core.call(move |v| ops::dispatch(v, &op, args)).await;
+    let result = if op == "read_file" {
+        read_file(&api, args).await
+    } else {
+        api.core.call(move |v| ops::dispatch(v, &op, args)).await
+    };
     match result {
         Ok(v) => axum::Json(v).into_response(),
-        Err(f) => {
-            let status = match f.kind {
-                ops::Kind::BadRequest => StatusCode::BAD_REQUEST,
-                ops::Kind::NotFound => StatusCode::NOT_FOUND,
-                ops::Kind::Conflict => StatusCode::CONFLICT,
-                ops::Kind::Busy => StatusCode::SERVICE_UNAVAILABLE,
-                ops::Kind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, axum::Json(serde_json::json!({ "error": f }))).into_response()
-        }
+        Err(f) => failure(f),
     }
+}
+
+/// `read_file` checks the path on the engine thread, then decodes and scales
+/// off it, so a large image does not hold up other calls.
+async fn read_file(api: &Api, args: serde_json::Value) -> ops::Res<serde_json::Value> {
+    let a: ops::ReadFileArgs = serde_json::from_value(args).map_err(|e| ops::Failure {
+        kind: ops::Kind::BadRequest,
+        message: format!("invalid arguments: {e}"),
+    })?;
+    let (a, file) = api
+        .core
+        .call(move |v| ops::read_file_ref(v, &a).map(|f| (a, f)))
+        .await?;
+    let out = off_thread(move || ops::read_file_finish(&file, &a).map(|x| x.0)).await?;
+    serde_json::to_value(out).map_err(|e| ops::Failure {
+        kind: ops::Kind::Internal,
+        message: e.to_string(),
+    })
+}
+
+/// Run blocking work (reading, decoding) on Tokio's blocking pool.
+pub(crate) async fn off_thread<T: Send + 'static>(
+    f: impl FnOnce() -> ops::Res<T> + Send + 'static,
+) -> ops::Res<T> {
+    // One file read or image decode per CPU at a time: a decode may take
+    // hundreds of MB, so a burst of requests must queue, not run at once.
+    static WORKERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(2, |n| n.get()))
+    });
+    let _permit = WORKERS.acquire().await.map_err(|e| ops::Failure {
+        kind: ops::Kind::Internal,
+        message: e.to_string(),
+    })?;
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
+        Err(ops::Failure {
+            kind: ops::Kind::Internal,
+            message: format!("worker failed: {e}"),
+        })
+    })
+}
+
+/// An operation's failure as an HTTP response: `{"error": {kind, message}}`.
+pub(crate) fn failure(f: ops::Failure) -> Response {
+    let status = match f.kind {
+        ops::Kind::BadRequest => StatusCode::BAD_REQUEST,
+        ops::Kind::NotFound => StatusCode::NOT_FOUND,
+        ops::Kind::Conflict => StatusCode::CONFLICT,
+        ops::Kind::Busy => StatusCode::SERVICE_UNAVAILABLE,
+        ops::Kind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, axum::Json(serde_json::json!({ "error": f }))).into_response()
 }
 
 /// Is this `Host` or `Origin` value a loopback name (any port)?

@@ -1,0 +1,344 @@
+//! Files as bytes, and images scaled to a bounded size (D22).
+//!
+//! [`Vault::file_ref`] checks a path on the engine's thread; the [`FileRef`]
+//! it returns reads, hashes and scales on any thread, so decoding a large
+//! image never holds up writes.
+//!
+//! Scaled images are derived data, like the index (C1): they are cached in
+//! `thumbs/` beside the index, never in the vault, keyed by the original's
+//! revision and the size, so a changed image simply gets new entries. Entries
+//! whose revision is no longer in the vault are pruned on sync; deleting the
+//! folder at any time is safe.
+
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+
+use crate::{Error, Result, Vault, io_err};
+
+/// The sizes a scaled image can have: the length of its longer side, in
+/// pixels. A request is rounded up to the next one, so the cache stays small.
+pub const IMAGE_SIZES: [u32; 5] = [128, 256, 512, 1024, 2048];
+
+/// Formats VaultDB decodes and scales. Others (SVG, AVIF, HEIC, TIFF, BMP,
+/// PDF, ...) are served as they are.
+const SCALABLE: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Largest image VaultDB decodes: width and height in pixels, and memory.
+const MAX_SIDE: u32 = 16_384;
+const MAX_ALLOC: u64 = 512 << 20;
+
+const JPEG_QUALITY: u8 = 85;
+
+/// A checked path to an existing file of the vault, ready to read on any
+/// thread. Made by [`Vault::file_ref`].
+#[derive(Debug, Clone)]
+pub struct FileRef {
+    pub path: String,
+    full: PathBuf,
+    thumbs: PathBuf,
+}
+
+/// A file's bytes, with the revision of exactly these bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileBytes {
+    pub path: String,
+    pub revision: String,
+    /// MIME type: from the bytes when they identify one, else from the extension.
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// An image no larger than the size asked for, or the original file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaledImage {
+    pub path: String,
+    /// Revision of the original file.
+    pub revision: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    /// Dimensions of `bytes`, when they are a raster image.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// The size used (one of [`IMAGE_SIZES`]); `None` when `bytes` is the
+    /// original file.
+    pub size: Option<u32>,
+    /// Why the original is returned: "fits" (already no larger) or
+    /// "not scalable" (a format VaultDB does not decode). `None` when scaled.
+    pub original_because: Option<&'static str>,
+}
+
+impl Vault {
+    /// Check `rel` (inside the vault, not a symbolic link, in a folder that
+    /// is part of the vault) and that it is a file.
+    pub fn file_ref(&self, rel: &str) -> Result<FileRef> {
+        let full = self.resolve(rel, false)?;
+        match std::fs::metadata(&full) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Err(Error::Refused(format!("{rel:?} is a folder, not a file"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(rel.to_string()));
+            }
+            Err(e) => return Err(io_err(rel)(e)),
+        }
+        Ok(FileRef {
+            path: rel.to_string(),
+            full,
+            thumbs: self.thumbs_dir(),
+        })
+    }
+
+    fn thumbs_dir(&self) -> PathBuf {
+        let index = self.index.path();
+        index.parent().unwrap_or(index).join("thumbs")
+    }
+
+    /// Delete cached scaled images whose original revision is no longer in
+    /// the vault, and leftover temporary files. Returns how many were removed.
+    pub fn prune_images(&self) -> Result<usize> {
+        let dir = self.thumbs_dir();
+        let Ok(shards) = std::fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let live: std::collections::HashSet<String> = self
+            .index
+            .query("SELECT DISTINCT revision FROM files", usize::MAX)?
+            .rows
+            .iter()
+            .filter_map(|r| {
+                r.first()?
+                    .as_str()?
+                    .strip_prefix("blake3:")
+                    .map(String::from)
+            })
+            .collect();
+        let mut removed = 0;
+        for shard in shards.flatten() {
+            let Ok(entries) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let keep = !name.starts_with('.')
+                    && name
+                        .split_once('-')
+                        .is_some_and(|(hex, _)| live.contains(hex));
+                if !keep && std::fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
+                }
+            }
+            let _ = std::fs::remove_dir(shard.path()); // only if now empty
+        }
+        Ok(removed)
+    }
+}
+
+/// The error for a file that is not at the revision the caller expects.
+fn changed(path: &str, expected: &str, current: &str) -> Error {
+    Error::Changed {
+        path: path.to_string(),
+        expected: expected.to_string(),
+        current: current.to_string(),
+    }
+}
+
+impl FileRef {
+    /// Read the whole file. With `expected`, it must be at that revision.
+    pub fn read(&self, expected: Option<&str>) -> Result<FileBytes> {
+        let (bytes, revision) = vaultdb_write::fsx::read_rev(&self.full)
+            .map_err(io_err(&self.path))?
+            .ok_or_else(|| Error::NotFound(self.path.clone()))?;
+        if let Some(exp) = expected
+            && exp != revision
+        {
+            return Err(changed(&self.path, exp, &revision));
+        }
+        Ok(FileBytes {
+            mime: mime_type(&self.path, &bytes),
+            path: self.path.clone(),
+            revision,
+            bytes,
+        })
+    }
+
+    /// The image scaled so that its longer side is at most `size` pixels,
+    /// rounded up to one of [`IMAGE_SIZES`]. The original is returned when
+    /// it already fits, or when VaultDB cannot decode its format. With
+    /// `expected`, the file must be at that revision.
+    pub fn scaled(&self, size: u32, expected: Option<&str>) -> Result<ScaledImage> {
+        let size = image_size(size)?;
+        let f = self.read(expected)?;
+        let dims = imagesize::blob_size(&f.bytes).ok();
+        let original = |because| ScaledImage {
+            width: dims.map(|d| d.width as u32),
+            height: dims.map(|d| d.height as u32),
+            path: f.path.clone(),
+            revision: f.revision.clone(),
+            mime: f.mime.clone(),
+            bytes: f.bytes.clone(),
+            size: None,
+            original_because: Some(because),
+        };
+        if !SCALABLE.contains(&f.mime.as_str()) {
+            return Ok(original("not scalable"));
+        }
+        if dims.is_some_and(|d| d.width.max(d.height) <= size as usize) {
+            return Ok(original("fits"));
+        }
+        let hex = f.revision.strip_prefix("blake3:").unwrap_or(&f.revision);
+        let shard = self.thumbs.join(&hex[..2.min(hex.len())]);
+        for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png")] {
+            let cached = shard.join(format!("{hex}-{size}.{ext}"));
+            if let Ok(bytes) = std::fs::read(&cached)
+                && let Ok(d) = imagesize::blob_size(&bytes)
+            {
+                return Ok(ScaledImage {
+                    path: f.path,
+                    revision: f.revision,
+                    mime: mime.into(),
+                    width: Some(d.width as u32),
+                    height: Some(d.height as u32),
+                    bytes,
+                    size: Some(size),
+                    original_because: None,
+                });
+            }
+        }
+        let img = decode(&f.bytes)
+            .map_err(|e| Error::Refused(format!("cannot scale {:?}: {e}", self.path)))?;
+        if img.width().max(img.height()) <= size {
+            // The header understated the size: serve the original.
+            return Ok(original("fits"));
+        }
+        let small = img.resize(size, size, image::imageops::FilterType::Lanczos3);
+        let (bytes, ext, mime) = encode(&small)
+            .map_err(|e| Error::Refused(format!("cannot scale {:?}: {e}", self.path)))?;
+        // The cache is an optimisation: failing to store an entry is not an error.
+        let _ = store(&shard, &format!("{hex}-{size}.{ext}"), &bytes);
+        Ok(ScaledImage {
+            path: f.path,
+            revision: f.revision,
+            mime: mime.into(),
+            width: Some(small.width()),
+            height: Some(small.height()),
+            bytes,
+            size: Some(size),
+            original_because: None,
+        })
+    }
+}
+
+/// Round a requested size up to one of [`IMAGE_SIZES`].
+pub fn image_size(requested: u32) -> Result<u32> {
+    if requested == 0 {
+        return Err(Error::Refused("size must be 1 or more (pixels)".into()));
+    }
+    Ok(IMAGE_SIZES
+        .into_iter()
+        .find(|&s| s >= requested)
+        .unwrap_or(IMAGE_SIZES[IMAGE_SIZES.len() - 1]))
+}
+
+fn decode(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+/// PNG for images with transparency, JPEG for the rest.
+fn encode(img: &DynamicImage) -> image::ImageResult<(Vec<u8>, &'static str, &'static str)> {
+    let mut out = Vec::new();
+    if img.has_alpha() {
+        img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut out))?;
+        Ok((out, "png", "image/png"))
+    } else {
+        let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
+        rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut out,
+            JPEG_QUALITY,
+        ))?;
+        Ok((out, "jpg", "image/jpeg"))
+    }
+}
+
+/// Write a cache entry: a temporary file renamed into place, so a reader
+/// never sees half of one.
+fn store(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A file's MIME type: from its bytes when they identify a format, else
+/// from its extension; `application/octet-stream` when neither says.
+pub fn mime_type(path: &str, bytes: &[u8]) -> String {
+    if let Some(t) = infer::get(bytes) {
+        return t.mime_type().to_string();
+    }
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let text = |t: &str| format!("{t}; charset=utf-8");
+    match ext.as_str() {
+        "md" | "markdown" => text("text/markdown"),
+        "txt" | "log" => text("text/plain"),
+        "csv" => text("text/csv"),
+        "tsv" => text("text/tab-separated-values"),
+        "json" | "canvas" => "application/json".into(),
+        "yaml" | "yml" => text("application/yaml"),
+        "svg" => "image/svg+xml".into(),
+        "html" | "htm" => text("text/html"),
+        "css" => text("text/css"),
+        "js" | "mjs" => text("text/javascript"),
+        "xml" => "application/xml".into(),
+        _ if std::str::from_utf8(bytes).is_ok() => text("text/plain"),
+        _ => "application/octet-stream".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_round_up_and_are_capped() {
+        assert_eq!(image_size(1).unwrap(), 128);
+        assert_eq!(image_size(128).unwrap(), 128);
+        assert_eq!(image_size(129).unwrap(), 256);
+        assert_eq!(image_size(1000).unwrap(), 1024);
+        assert_eq!(image_size(99_999).unwrap(), 2048);
+        assert!(image_size(0).is_err());
+    }
+
+    #[test]
+    fn mime_types_come_from_bytes_then_extension() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        assert_eq!(mime_type("x.dat", png), "image/png");
+        assert_eq!(mime_type("a.md", b"# A"), "text/markdown; charset=utf-8");
+        assert_eq!(mime_type("a.svg", b"<svg/>"), "image/svg+xml");
+        assert_eq!(
+            mime_type("a.bin", &[0xff, 0xfe, 0x00, 0x81]),
+            "application/octet-stream"
+        );
+        assert_eq!(mime_type("NOTES", b"plain"), "text/plain; charset=utf-8");
+    }
+}

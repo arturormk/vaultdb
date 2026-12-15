@@ -3,7 +3,7 @@
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{Json, ServerHandler, tool, tool_handler, tool_router};
 
@@ -16,7 +16,7 @@ VaultDB serves a folder of Markdown notes (an Obsidian-compatible vault) as a da
 The files are the data; there is no fixed schema: frontmatter properties are discovered as \
 they are used. Start with vault_info to see which properties, folders and tags exist. Use \
 query (VaultDB SQL) for structured questions, search for words in the text, read_note to \
-read one note, read_notes for several at once; grep only as a fallback, for regular expressions or exact punctuation. \
+read one note, read_notes for several at once, read_file to see an image; grep only as a fallback, for regular expressions or exact punctuation. \
 Prefer the specific tool or edit over a generic one even when a generic one (grep, text \
 replacement, rewriting a note) would also work: the specific ones keep notes intact and \
 need less text. Results may carry a `hint` when a specific tool would have served better; \
@@ -222,6 +222,49 @@ impl VaultMcp {
     ) -> Result<Json<ops::NotesOut>, String> {
         self.note("read_notes", &ctx, &format!("{:?}", a.paths));
         self.run("read_notes", a, ops::read_notes).await
+    }
+
+    #[tool(
+        description = "Look at an image of the vault (PNG, JPEG, GIF, WebP): returns the \
+                       image itself, scaled so its longer side is at most `size` pixels \
+                       (128, 256, 512, 1024 or 2048; default 1024; a smaller image comes \
+                       back as it is), with its revision and dimensions. Ask for a small \
+                       size first and a larger one only if details matter. For other files \
+                       (PDF, SVG, ...) use read_note, which gives their details.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_file(
+        &self,
+        Parameters(a): Parameters<ops::ReadFileArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        self.note(
+            "read_file",
+            &ctx,
+            &format!("{:?} size={:?}", a.path, a.size),
+        );
+        let fail = |e: ops::Failure| {
+            self.log
+                .line(&format!("[mcp] read_file failed: {}", e.message));
+            e.message
+        };
+        let (a, file) = self
+            .core
+            .call(move |v| ops::read_file_ref(v, &a).map(|f| (a, f)))
+            .await
+            .map_err(fail)?;
+        let (mut out, _) = crate::off_thread(move || ops::read_file_finish(&file, &a))
+            .await
+            .map_err(fail)?;
+        let data = std::mem::take(&mut out.content_base64);
+        let mut details = serde_json::to_value(&out).map_err(|e| e.to_string())?;
+        if let Some(m) = details.as_object_mut() {
+            m.remove("content_base64");
+        }
+        Ok(CallToolResult::success(vec![
+            ContentBlock::image(data, out.mime.clone()),
+            ContentBlock::text(details.to_string()),
+        ]))
     }
 
     #[tool(

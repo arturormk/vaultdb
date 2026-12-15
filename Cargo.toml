@@ -6,3 +6,15 @@ members = ["crates/*", "tools/*"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"
+
+# Image decoding and scaling (D22) is ~50x slower unoptimised; keep debug
+# builds and tests usable without slowing down the rest of the build.
+[profile.dev.package]
+image = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+gif = { opt-level = 3 }
+moxcms = { opt-level = 3 }

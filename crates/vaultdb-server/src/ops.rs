@@ -6,8 +6,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use vaultdb_engine::{
-    Attached, BodyEdit, Deleted, Embed, Error, GrepOptions, Match, MoveOptions, Moved, Op,
-    Replaced, Target, Vault, Written, yaml_value,
+    Attached, BodyEdit, Deleted, Embed, Error, FileRef, GrepOptions, Match, MoveOptions, Moved, Op,
+    Replaced, ScaledImage, Target, Vault, Written, yaml_value,
 };
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
@@ -48,7 +48,9 @@ impl From<Error> for Failure {
             | Error::AlreadyExists(_) => Kind::BadRequest,
             Error::NotFound(_) => Kind::NotFound,
             Error::LinksNotUpdated { .. } | Error::Refused(_) => Kind::BadRequest,
-            Error::Conflict { .. } | Error::Interrupted(_) => Kind::Conflict,
+            Error::Conflict { .. } | Error::Changed { .. } | Error::Interrupted(_) => {
+                Kind::Conflict
+            }
             Error::Busy(_) => Kind::Busy,
             Error::Index(vaultdb_index::Error::Query(_) | vaultdb_index::Error::Search(_)) => {
                 Kind::BadRequest
@@ -1102,6 +1104,82 @@ impl From<Replaced> for ReplaceFileOut {
     }
 }
 
+// ---------------------------------------------------------------- read_file
+
+/// Formats `read_file` returns (those MCP clients and models accept).
+pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Size `read_file` scales to when none is given.
+pub const DEFAULT_IMAGE_SIZE: u32 = 1024;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadFileArgs {
+    /// Vault-relative path of an image (PNG, JPEG, GIF or WebP).
+    pub path: String,
+    /// Longest side in pixels, rounded up to 128, 256, 512, 1024 or 2048
+    /// (default 1024). An image already this small comes back as it is.
+    pub size: Option<i64>,
+    /// Only if the file is still at this revision.
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadFileOut {
+    pub path: String,
+    /// The original file's revision.
+    pub revision: String,
+    /// Type of the bytes returned (a scaled image may change format).
+    #[serde(rename = "type")]
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// False when the original is returned because it already fits.
+    pub scaled: bool,
+    /// The bytes, base64-encoded.
+    pub content_base64: String,
+}
+
+/// The engine-thread half of `read_file`: check the path.
+pub fn read_file_ref(v: &mut Vault, a: &ReadFileArgs) -> Res<FileRef> {
+    Ok(v.file_ref(&a.path)?)
+}
+
+/// The rest of `read_file`, to run off the engine thread: read and scale.
+pub fn read_file_finish(f: &FileRef, a: &ReadFileArgs) -> Res<(ReadFileOut, ScaledImage)> {
+    let size = match a.size {
+        None => DEFAULT_IMAGE_SIZE,
+        Some(s) => u32::try_from(s).ok().filter(|&s| s > 0).ok_or_else(|| {
+            bad(format!(
+                "size must be a number of pixels (1 or more), got {s}"
+            ))
+        })?,
+    };
+    let img = f.scaled(size, a.expected_revision.as_deref())?;
+    if !IMAGE_TYPES.contains(&img.mime.as_str()) {
+        return Err(bad(format!(
+            "{:?} is {}, not an image read_file returns (PNG, JPEG, GIF, WebP): use read_note \
+             for its details; programs can fetch its bytes from GET /files/<path>",
+            f.path, img.mime
+        )));
+    }
+    use base64::Engine;
+    let out = ReadFileOut {
+        path: img.path.clone(),
+        revision: img.revision.clone(),
+        mime: img.mime.clone(),
+        width: img.width,
+        height: img.height,
+        scaled: img.size.is_some(),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(&img.bytes),
+    };
+    Ok((out, img))
+}
+
+pub fn read_file(v: &mut Vault, a: ReadFileArgs) -> Res<ReadFileOut> {
+    let f = read_file_ref(v, &a)?;
+    Ok(read_file_finish(&f, &a)?.0)
+}
+
 /// The JSON API: run an operation by name on JSON arguments.
 pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
     fn run<A: for<'de> Deserialize<'de>, T: Serialize>(
@@ -1123,6 +1201,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "grep" => run(v, args, grep),
         "read_note" => run(v, args, read_note),
         "read_notes" => run(v, args, read_notes),
+        "read_file" => run(v, args, read_file),
         "update_properties" => run(v, args, update_properties),
         "edit_body" => run(v, args, edit_body),
         "create_note" => run(v, args, create_note),
@@ -1146,6 +1225,7 @@ pub const OPERATIONS: &[&str] = &[
     "grep",
     "read_note",
     "read_notes",
+    "read_file",
     "update_properties",
     "edit_body",
     "create_note",

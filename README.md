@@ -556,6 +556,7 @@ its real address and token path filled in.
 | `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
+| `read_file` | read | Look at an image (PNG, JPEG, GIF, WebP): the image itself, scaled so its longer side is at most `size` (128–2048, default 1024). Over MCP it is image content, so agents see it. |
 | `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. For an image, PDF or other binary file: its size, type, image dimensions, the notes linking to it, and its revision (`file`). |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `edit_body` | write | Edit the body without rewriting the rest: `path`, `expected_revision`, `edits` (`set_task`, `append`, `replace_section`, `replace_text`; see [Editing note bodies](#editing-note-bodies)). Returns the new revision and the lines each edit wrote. |
@@ -575,7 +576,14 @@ its real address and token path filled in.
 ### JSON API
 
 The same operations, with the same arguments and results:
-`POST /api/<tool name>` with a JSON object. `GET /api` lists them.
+`POST /api/<tool name>` with a JSON object. `GET /api` lists them. The full
+reference, with every operation, error and header, is
+[`docs/JSON-API.md`](docs/JSON-API.md).
+
+`GET /files/<path>` returns any file's bytes, and `?size=N` returns an image
+scaled down (cached in `.vaultdb/thumbs/`, never in the vault). The ETag is
+the file's revision, and `?rev=` pins one. See
+[Files and images](docs/JSON-API.md#files-and-images).
 
 ```sh
 TOKEN=$(cat ~/Notes/.vaultdb/server.token)

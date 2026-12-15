@@ -10,14 +10,16 @@
 
 mod attach;
 mod grep;
+mod media;
 mod relocate;
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use attach::{Attached, Embed, FileInfo, MAX_ATTACHMENT, Replaced, check_type};
 pub use grep::{GrepHit, GrepOptions, GrepResult};
+pub use media::{FileBytes, FileRef, IMAGE_SIZES, ScaledImage, image_size, mime_type};
 pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
 use serde_json::Value as Json;
 pub use vaultdb_core::relink::Change as LinkChange;
@@ -63,6 +65,13 @@ pub enum Error {
         current: Option<String>,
         /// Conflict copy holding the proposed content, if one was made.
         proposal: Option<String>,
+    },
+    /// A read pinned to a revision the file is no longer at.
+    #[error("{path:?} changed: it is no longer at revision {expected} (now {current})")]
+    Changed {
+        path: String,
+        expected: String,
+        current: String,
     },
     #[error(
         "cannot move {path:?}: {} link(s) to it could not be rewritten exactly, so nothing was changed:\n{}\nChange or remove these links first (edit_body), or move anyway with allow_unfixed_links (they will then point nowhere).",
@@ -145,7 +154,12 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Vault {
     index: Index,
     root: PathBuf,
+    /// When cached scaled images were last pruned.
+    pruned: Option<Instant>,
 }
+
+/// How often [`Vault::sync`] prunes cached scaled images.
+const PRUNE_EVERY: Duration = Duration::from_secs(600);
 
 fn io_err(path: &str) -> impl FnOnce(io::Error) -> Error + '_ {
     move |source| Error::Io {
@@ -159,7 +173,11 @@ impl Vault {
     pub fn open(root: &Path, opts: Options) -> Result<Vault> {
         let index = Index::open(root, opts)?;
         let root = index.root().to_path_buf();
-        let v = Vault { index, root };
+        let v = Vault {
+            index,
+            root,
+            pruned: None,
+        };
         // Put back what an interrupted change left, before anything reads
         // the vault (if another process holds the lock, it does this itself).
         let pending = vaultdb_write::txn::txn_dir(&v.root.join(".vaultdb"));
@@ -179,8 +197,16 @@ impl Vault {
         &self.index
     }
 
+    /// Bring the index up to date. Now and then (and on a full sync) this
+    /// also prunes cached scaled images of files that changed or went away.
     pub fn sync(&mut self, full: bool) -> Result<SyncReport> {
-        Ok(self.index.sync(full)?)
+        let report = self.index.sync(full)?;
+        if full || self.pruned.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+            self.pruned = Some(Instant::now());
+            // The cache is disposable: a failed prune is retried next time.
+            let _ = self.prune_images();
+        }
+        Ok(report)
     }
 
     pub fn query(&self, sql: &str, limit: usize) -> Result<QueryResult> {
