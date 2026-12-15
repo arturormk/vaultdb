@@ -298,8 +298,11 @@ fn small_and_unscalable_files_come_back_as_they_are() {
         .unwrap();
     assert_eq!(svg.original_because, Some("not scalable"));
     assert_eq!(svg.mime, "image/svg+xml");
-    let note = v.file_ref("Home.md").unwrap().scaled(128, None).unwrap();
-    assert_eq!(note.original_because, Some("not scalable"));
+    let note = v.file_ref("Home.md").unwrap().scaled(128, None);
+    assert!(
+        matches!(&note, Err(Error::NotAnImage { mime, .. }) if mime.starts_with("text/markdown")),
+        "{note:?}"
+    );
     assert!(cache(&t.0).is_empty());
 }
 

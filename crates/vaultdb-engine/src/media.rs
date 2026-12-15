@@ -339,6 +339,27 @@ impl FileRef {
         Ok(file)
     }
 
+    /// The file's type, from its first bytes (and its extension).
+    fn head_mime(&self) -> Result<String> {
+        let file = self.open_inside()?;
+        let mut head = Vec::with_capacity(8 << 10);
+        file.take(8 << 10)
+            .read_to_end(&mut head)
+            .map_err(io_err(&self.path))?;
+        Ok(mime_type(&self.path, &head))
+    }
+
+    fn must_be_image(&self, mime: &str) -> Result<()> {
+        if mime.starts_with("image/") {
+            Ok(())
+        } else {
+            Err(Error::NotAnImage {
+                path: self.path.clone(),
+                mime: mime.to_string(),
+            })
+        }
+    }
+
     /// Open the file to read any part of it, without reading it into
     /// memory. Its revision is the hash of its whole content, computed once
     /// per version of the file and remembered (see [`Stamp`]). With
@@ -393,11 +414,16 @@ impl FileRef {
 
     /// The image scaled so that its longer side is at most `size` pixels,
     /// rounded up to one of [`IMAGE_SIZES`]. The original is returned when
-    /// it already fits, or when VaultDB cannot decode its format. With
-    /// `expected`, the file must be at that revision.
+    /// it already fits, or when VaultDB cannot decode its format (SVG, HEIC,
+    /// …). A file that is not an image at all is refused with
+    /// [`Error::NotAnImage`], judged from its first bytes before the rest is
+    /// read. With `expected`, the file must be at that revision.
     pub fn scaled(&self, size: u32, expected: Option<&str>) -> Result<ScaledImage> {
         let size = image_size(size)?;
+        self.must_be_image(&self.head_mime()?)?;
         let f = self.read(expected)?;
+        // Checked again: the file may have been replaced since.
+        self.must_be_image(&f.mime)?;
         let dims = imagesize::blob_size(&f.bytes).ok();
         let original = |because| ScaledImage {
             width: dims.map(|d| d.width as u32),

@@ -2,8 +2,9 @@
 //! size (D22). The route is read-only and needs the same token as the rest.
 //!
 //! - `?size=N` scales an image so its longer side is at most N pixels (rounded
-//!   up to one of [`vaultdb_engine::IMAGE_SIZES`]); other files, and images
-//!   already that small, come back as they are (`X-VaultDB-Scaled: false`).
+//!   up to one of [`vaultdb_engine::IMAGE_SIZES`]); images it cannot decode
+//!   (SVG, HEIC, …), and images already that small, come back as they are
+//!   (`X-VaultDB-Scaled: false`). A file that is not an image gives 415.
 //! - `?rev=<revision>` serves only that revision (409 otherwise), and such a
 //!   response never changes, so it may be cached for good.
 //! - The ETag is the revision of the bytes actually read (plus the size for
@@ -106,16 +107,32 @@ pub(crate) async fn get_file(
         };
     };
     let served = off_thread(move || -> ops::Res<_> {
-        let img = file.scaled(size, rev.as_deref())?;
+        let img = match file.scaled(size, rev.as_deref()) {
+            // 415, not the whole file: a thumbnail of a video or PDF would
+            // otherwise be the video or PDF itself.
+            Err(e @ Error::NotAnImage { .. }) => return Ok(Err(Failure::from(e))),
+            r => r?,
+        };
         let etag = match img.size {
             Some(n) => format!("\"{}@{n}\"", img.revision),
             None => format!("\"{}\"", img.revision),
         };
-        Ok((img.bytes, img.mime, img.revision, etag, img.size.is_some()))
+        Ok(Ok((
+            img.bytes,
+            img.mime,
+            img.revision,
+            etag,
+            img.size.is_some(),
+        )))
     })
     .await;
     let (bytes, mime, revision, etag, scaled) = match served {
-        Ok(x) => x,
+        Ok(Ok(x)) => x,
+        Ok(Err(f)) => {
+            let mut r = failure(f);
+            *r.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+            return r;
+        }
         Err(f) => return failure(f),
     };
     let mut h = common_headers(&etag, &revision, cache);

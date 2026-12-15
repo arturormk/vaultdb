@@ -83,6 +83,9 @@ pub enum Error {
         links.join("\n")
     )]
     LinksNotUpdated { path: String, links: Vec<String> },
+    /// A scaled image was asked for a file that is not an image.
+    #[error("{path:?} is {mime}, not an image, so it has no scaled version: fetch it without size")]
+    NotAnImage { path: String, mime: String },
     #[error("{0}")]
     Interrupted(String),
     /// A request that cannot be done as asked; the message says why.

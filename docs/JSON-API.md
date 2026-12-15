@@ -201,7 +201,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o photo.jpg \
   symbolic link, and in a folder that is part of the vault. VaultDB's own
   `.vaultdb/` is never served. Errors use the same JSON shape and statuses
   as the operations: 400 for an invalid or protected path or a folder, 404
-  when there is no such file.
+  when there is no such file, 415 for `size` on a file that isn't an image.
 - **Any file** can be fetched, notes included. `Content-Type` comes from the
   bytes when they identify a format, else from the extension
   (`text/markdown; charset=utf-8` for notes).
@@ -212,7 +212,7 @@ curl -s -H "Authorization: Bearer $TOKEN" -o photo.jpg \
 
 | Query parameter | Effect |
 |---|---|
-| `size=N` | For PNG, JPEG, GIF and WebP: scale so the longer side is at most N pixels. N is rounded up to 128, 256, 512, 1024 or 2048, and larger values give 2048. An image that already fits, and any other file (SVG, PDF, HEIC, …), comes back unchanged. |
+| `size=N` | For PNG, JPEG, GIF and WebP: scale so the longer side is at most N pixels. N is rounded up to 128, 256, 512, 1024 or 2048, and larger values give 2048. An image that already fits, and an image VaultDB can't decode (SVG, HEIC, …), comes back unchanged. A file that isn't an image (PDF, video, note, …) gives 415 with `kind: "bad_request"`, so a thumbnail request never downloads a whole video. |
 | `rev=<revision>` | Serve only this revision. Any other gives 409 with `kind: "conflict"`. |
 
 ### Response headers
@@ -306,7 +306,7 @@ curl -s localhost:8765/api/sign_url -H "Authorization: Bearer $TOKEN" \
 | Argument | Type | |
 |---|---|---|
 | **`path`** | string | The file. It must exist and be one the API may read. |
-| `size` | integer | For an image: the link serves it scaled, as `?size=` does. |
+| `size` | integer | For an image: the link serves it scaled, as `?size=` does (415 for a file that isn't an image). |
 | `revision` | string | The link serves only this version: it gives 409 once the file changes, and browsers may cache it for good. Without it, the link follows the file. |
 | `expires_in` | integer | Seconds the link works: default 3600 (an hour), at most 86400 (a day). |
 

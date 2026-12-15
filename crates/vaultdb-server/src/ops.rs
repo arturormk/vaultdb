@@ -43,6 +43,7 @@ fn kind_of(e: &Error) -> Kind {
         | Error::OutsideVault(_)
         | Error::Protected(_)
         | Error::NotText(_)
+        | Error::NotAnImage { .. }
         | Error::BadPattern(_)
         | Error::Edit { .. }
         | Error::AlreadyExists(_) => Kind::BadRequest,
@@ -1592,13 +1593,19 @@ pub fn read_file_finish(f: &FileRef, a: &ReadFileArgs) -> Res<(ReadFileOut, Scal
             ))
         })?,
     };
-    let img = f.scaled(size, a.expected_revision.as_deref())?;
-    if !IMAGE_TYPES.contains(&img.mime.as_str()) {
-        return Err(bad(format!(
-            "{:?} is {}, not an image read_file returns (PNG, JPEG, GIF, WebP): use read_note \
+    let not_image = |mime: &str| {
+        bad(format!(
+            "{:?} is {mime}, not an image read_file returns (PNG, JPEG, GIF, WebP): use read_note \
              for its details; programs can fetch its bytes from GET /files/<path>",
-            f.path, img.mime
-        )));
+            f.path
+        ))
+    };
+    let img = match f.scaled(size, a.expected_revision.as_deref()) {
+        Err(Error::NotAnImage { mime, .. }) => return Err(not_image(&mime)),
+        r => r?,
+    };
+    if !IMAGE_TYPES.contains(&img.mime.as_str()) {
+        return Err(not_image(&img.mime));
     }
     use base64::Engine;
     let out = ReadFileOut {
