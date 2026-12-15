@@ -215,6 +215,19 @@ async fn api_call(
     api.log.line(&format!("[api] {op}"));
     let result = if op == "read_file" {
         read_file(&api, args).await
+    } else if op == "changes" {
+        match serde_json::from_value(args) {
+            Ok(a) => changes(&api.core, a).await.and_then(|o| {
+                serde_json::to_value(o).map_err(|e| ops::Failure {
+                    kind: ops::Kind::Internal,
+                    message: e.to_string(),
+                })
+            }),
+            Err(e) => Err(ops::Failure {
+                kind: ops::Kind::BadRequest,
+                message: format!("invalid arguments: {e}"),
+            }),
+        }
     } else if op == "sign_url" {
         match serde_json::from_value(args) {
             Ok(a) => sign_url(&api.core, api.links.as_deref(), a)
@@ -236,6 +249,33 @@ async fn api_call(
     match result {
         Ok(v) => axum::Json(v).into_response(),
         Err(f) => failure(f),
+    }
+}
+
+/// `changes` with a long poll: while nothing is new, wait for the engine's
+/// next sync (after a write, or the watcher's) and look again, until `wait`
+/// runs out. Waiting holds no engine time. Changes another process recorded
+/// show up when this server's watcher syncs; without a watcher the log is
+/// read again every 2 s.
+pub(crate) async fn changes(core: &Handle, a: ops::ChangesArgs) -> ops::Res<ops::ChangesOut> {
+    let wait = ops::wait_of(&a)?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut syncs = core.syncs();
+    loop {
+        // Mark the current sync seen before reading, so one that lands
+        // between the read and the wait still wakes us.
+        syncs.borrow_and_update();
+        let args = a.clone();
+        let out = core.call(move |v| ops::changes(v, args)).await?;
+        let now = tokio::time::Instant::now();
+        if !out.changes.is_empty() || out.reset || a.since.is_none() || now >= deadline {
+            return Ok(out);
+        }
+        let nap = (deadline - now).min(std::time::Duration::from_secs(2));
+        // If the engine stopped, no sync will come: wait out the nap.
+        if let Ok(Err(_)) = tokio::time::timeout(nap, syncs.changed()).await {
+            tokio::time::sleep(nap).await;
+        }
     }
 }
 

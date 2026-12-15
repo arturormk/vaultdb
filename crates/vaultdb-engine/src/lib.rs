@@ -27,11 +27,11 @@ pub use media::{FileBytes, FileRef, IMAGE_SIZES, OpenFile, ScaledImage, image_si
 pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
 use serde_json::Value as Json;
 pub use vaultdb_core::relink::Change as LinkChange;
-use vaultdb_index::{Index, Info, QueryResult, SyncReport};
+use vaultdb_index::{Index, Info, Intent, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
 
 pub use vaultdb_core::body::{BodyEdit, LineRange, Target};
-pub use vaultdb_index::{Group, Hit, Match, Options, Params, SearchResult};
+pub use vaultdb_index::{Change, Changes, Group, Hit, Match, Options, Params, SearchResult};
 pub use vaultdb_write::{Op, Value, yaml_value};
 
 #[derive(Debug, thiserror::Error)]
@@ -224,6 +224,33 @@ impl Vault {
 
     pub fn query(&self, sql: &str, limit: usize) -> Result<QueryResult> {
         Ok(self.index.query(sql, limit)?)
+    }
+
+    /// Changes after the cursor `since`, in `folder` (D31). Reads the log as
+    /// the last sync left it: sync first to include changes not yet seen.
+    pub fn changes(
+        &self,
+        since: Option<&str>,
+        folder: Option<&str>,
+        limit: usize,
+    ) -> Result<Changes> {
+        Ok(self.index.changes(since, folder, limit)?)
+    }
+
+    /// How many syncs this vault's index has completed (any change to the
+    /// log comes with one).
+    pub fn syncs(&self) -> u64 {
+        self.index.syncs()
+    }
+
+    /// Announce writes to the change log, so they are recorded as
+    /// VaultDB's. A failure here only loses that label, never the write.
+    fn expect(&self, intents: &[Intent]) -> Vec<i64> {
+        self.index.expect(intents).unwrap_or_default()
+    }
+
+    fn forget(&self, ids: &[i64]) {
+        let _ = self.index.forget(ids);
     }
 
     /// A query with values for its placeholders (`?`, `:name`), kept apart
@@ -485,14 +512,21 @@ impl Vault {
     pub fn create(&mut self, rel: &str, content: &str) -> Result<Written> {
         let full = self.resolve(rel, true)?;
         let _lock = self.lock()?;
-        vaultdb_write::create(&full, content.as_bytes()).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => Error::AlreadyExists(rel.to_string()),
-            _ => Error::Io {
-                path: rel.into(),
-                source: e,
-            },
-        })?;
         let revision = vaultdb_core::revision(content.as_bytes());
+        let ids = self.expect(&[Intent::Write {
+            path: rel.into(),
+            revision: revision.clone(),
+        }]);
+        if let Err(e) = vaultdb_write::create(&full, content.as_bytes()) {
+            self.forget(&ids);
+            return Err(match e.kind() {
+                io::ErrorKind::AlreadyExists => Error::AlreadyExists(rel.to_string()),
+                _ => Error::Io {
+                    path: rel.into(),
+                    source: e,
+                },
+            });
+        }
         Ok(self.written(rel, revision, None, None, false))
     }
 
@@ -503,13 +537,21 @@ impl Vault {
         expected: &str,
         new: &[u8],
     ) -> Result<Written> {
-        match vaultdb_write::replace(full, expected, new).map_err(io_err(rel))? {
+        let revision = vaultdb_core::revision(new);
+        let ids = self.expect(&[Intent::Write {
+            path: rel.into(),
+            revision: revision.clone(),
+        }]);
+        let out = vaultdb_write::replace(full, expected, new).map_err(io_err(rel));
+        if !matches!(out, Ok(Outcome::Committed { .. })) {
+            self.forget(&ids);
+        }
+        match out? {
             Outcome::Committed {
                 preserved,
                 fallback,
             } => {
                 let preserved = preserved.map(|p| self.rel_of(&p));
-                let revision = vaultdb_core::revision(new);
                 Ok(self.written(
                     rel,
                     revision,

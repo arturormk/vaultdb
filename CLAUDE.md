@@ -61,8 +61,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 - `crates/vaultdb-index/`: the disposable SQLite index in `<vault>/.vaultdb/`
   (D6): incremental sync, VaultDB SQL (ported from query-lab) with
   placeholder values (`src/sql/params.rs`, D26), full-text search (ported
-  from fts-lab). A rebuild is built beside the live index and copied in
-  (D27). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
+  from fts-lab), the change log with cursors (`src/changes.rs`, D31). A
+  rebuild is built beside the live index and copied in (D27). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`
   and must match the views in `src/schema.rs`; bump `schema::VERSION` when
   either changes.
 - `crates/vaultdb-write/`: verified single-file writes (D4 verify-exchange),
@@ -82,7 +82,7 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   (`src/links.rs`, key in `.vaultdb/link.key`, D25); the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
-- `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
+- `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `changes`, `search`, `info`,
   `grep`, `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
   `edit`, `task`, `mv`, `rm`, `batch`, `attach`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).
 - `tools/`: experiment tools that are kept. Each tool has a README.

@@ -121,6 +121,7 @@ fn mcp_over_stdio() {
         [
             "attach_file",
             "batch",
+            "changes",
             "create_note",
             "delete_note",
             "edit_body",
@@ -1800,5 +1801,164 @@ fn params_and_batches() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&o.stdout).contains('1'), "{o:?}");
+    std::fs::remove_dir_all(&vault).unwrap();
+}
+
+#[test]
+fn change_log_and_long_polls() {
+    let vault = vault_copy("changes");
+    let (_server, port, bearer) = start_http(&vault);
+    let host = format!("127.0.0.1:{port}");
+    let hdrs = [
+        ("Content-Type", "application/json"),
+        ("Authorization", bearer.as_str()),
+    ];
+    let api = |op: &str, body: Value| -> (u16, Value) {
+        let (s, b) = http(
+            port,
+            "POST",
+            &format!("/api/{op}"),
+            &host,
+            &hdrs,
+            &body.to_string(),
+        );
+        (s, serde_json::from_str(&b).unwrap_or(Value::String(b)))
+    };
+    let kinds = |r: &Value| -> Vec<(String, String, String, String)> {
+        r["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let s = |k: &str| c[k].as_str().unwrap_or("").to_string();
+                (s("kind"), s("path"), s("old_path"), s("origin"))
+            })
+            .collect()
+    };
+    let e = |k: &str, p: &str, o: &str, origin: &str| {
+        (
+            k.to_string(),
+            p.to_string(),
+            o.to_string(),
+            origin.to_string(),
+        )
+    };
+
+    let (s, start) = api("changes", json!({}));
+    assert_eq!(s, 200, "{start}");
+    assert_eq!(start["changes"], json!([]));
+    let cursor = start["cursor"].as_str().unwrap().to_string();
+
+    // VaultDB's own writes: a create, a move (Home's link to Beta is
+    // rewritten in the same transaction), a folder move, a delete.
+    let (s, r) = api(
+        "create_note",
+        json!({"path": "Inbox/Idea.md", "properties": {"a": "1"}}),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (s, r) = api(
+        "move_note",
+        json!({"path": "Projects/Beta.md", "new_path": "Archive/Beta.md"}),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (s, r) = api(
+        "move_note",
+        json!({"path": "Inbox", "new_path": "Notes/Inbox"}),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (s, r) = api("delete_note", json!({"path": "People/Ana.md"}));
+    assert_eq!(s, 200, "{r}");
+    let (s, r) = api("changes", json!({"since": cursor}));
+    assert_eq!(s, 200, "{r}");
+    let got = kinds(&r);
+    for want in [
+        e("created", "Inbox/Idea.md", "", "vaultdb"),
+        e("moved", "Archive/Beta.md", "Projects/Beta.md", "vaultdb"),
+        e("moved", "Notes/Inbox/Idea.md", "Inbox/Idea.md", "vaultdb"),
+        e("deleted", "People/Ana.md", "", "vaultdb"),
+    ] {
+        assert!(got.contains(&want), "{want:?} missing from {got:?}");
+    }
+    assert!(
+        got.iter()
+            .filter(|c| c.0 == "modified")
+            .all(|c| c.3 == "vaultdb"),
+        "{got:?}"
+    );
+    let cursor = r["cursor"].as_str().unwrap().to_string();
+
+    // Nothing new: a call with wait returns empty when the wait runs out.
+    let t = Instant::now();
+    let (_, r) = api("changes", json!({"since": cursor, "wait": 1}));
+    assert_eq!(r["changes"], json!([]));
+    assert!(
+        t.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(r["cursor"], json!(cursor));
+
+    // A long poll returns as soon as the watcher sees an external edit.
+    let poll = {
+        let (host, bearer, cursor) = (host.clone(), bearer.clone(), cursor.clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let (_, b) = http(
+                port,
+                "POST",
+                "/api/changes",
+                &host,
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Authorization", bearer.as_str()),
+                ],
+                &json!({"since": cursor, "wait": 30, "folder": "Projects"}).to_string(),
+            );
+            (t.elapsed(), serde_json::from_str::<Value>(&b).unwrap())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(vault.join("Elsewhere.md"), "not in the folder\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    std::fs::write(vault.join("Projects/Gamma.md"), "# Gamma\n").unwrap();
+    let (took, r) = poll.join().unwrap();
+    assert_eq!(
+        kinds(&r),
+        [e("created", "Projects/Gamma.md", "", "external")]
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert!(
+        took >= Duration::from_millis(1500),
+        "returned before the change: {took:?}"
+    );
+
+    // Bad arguments.
+    let (s, _) = api("changes", json!({"since": "nonsense"}));
+    assert_eq!(s, 400);
+    let (s, _) = api("changes", json!({"since": cursor, "wait": -1}));
+    assert_eq!(s, 400);
+
+    // The CLI reads the same log.
+    let out = Command::new(BIN)
+        .arg("-C")
+        .arg(&vault)
+        .args(["--format", "json", "changes", "--since", &cursor])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let got = kinds(&r);
+    assert!(
+        got.contains(&e("created", "Projects/Gamma.md", "", "external")),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&e("created", "Elsewhere.md", "", "external")),
+        "{got:?}"
+    );
     std::fs::remove_dir_all(&vault).unwrap();
 }

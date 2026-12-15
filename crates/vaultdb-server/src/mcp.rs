@@ -113,6 +113,37 @@ impl VaultMcp {
     }
 
     #[tool(
+        description = "Follow changes to the vault's files: notes and attachments created, \
+                       modified, deleted or moved, by VaultDB (origin vaultdb) or by any other \
+                       program (origin external), oldest first. Call once without since to get \
+                       a cursor; later calls with since return what changed after it, and a \
+                       new cursor. With wait (seconds, at most 60) the call waits for a change \
+                       if there is none yet. reset means the cursor cannot be continued: read \
+                       what you need again, then continue from the new cursor. folder limits \
+                       it to one folder.",
+        annotations(read_only_hint = true)
+    )]
+    async fn changes(
+        &self,
+        Parameters(a): Parameters<ops::ChangesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::ChangesOut>, String> {
+        self.note(
+            "changes",
+            &ctx,
+            &format!(
+                "since={:?} folder={:?} wait={:?}",
+                a.since, a.folder, a.wait
+            ),
+        );
+        crate::changes(&self.core, a).await.map(Json).map_err(|e| {
+            self.log
+                .line(&format!("[mcp] changes failed: {}", e.message));
+            e.message
+        })
+    }
+
+    #[tool(
         description = "Overview of the vault: number of notes, the folders with most notes, every \
                        frontmatter property (how many notes use it, its kinds, common values), \
                        common tags, unresolved links and conflict copies. Call this first.",

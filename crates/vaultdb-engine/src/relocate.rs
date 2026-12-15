@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use serde_json::Value as Json;
 use vaultdb_core::Resolver;
 use vaultdb_core::relink::{Change, relink};
+use vaultdb_index::Intent;
 use vaultdb_write::txn::{self, Op as TxnOp, Outcome as TxnOutcome};
 
 use crate::{Error, GrepOptions, Result, Vault, io_err};
@@ -450,6 +451,39 @@ impl Vault {
     /// Commit `ops` as one transaction. Returns the conflict copies of late
     /// writes by other programs.
     pub(crate) fn commit(
+        &mut self,
+        lock: &vaultdb_write::VaultLock,
+        ops: &[TxnOp],
+    ) -> Result<Vec<String>> {
+        let intents: Vec<Intent> = ops
+            .iter()
+            .map(|op| match op {
+                TxnOp::Write { path, content, .. } | TxnOp::Create { path, content } => {
+                    Intent::Write {
+                        path: path.clone(),
+                        revision: content.revision(),
+                    }
+                }
+                TxnOp::Delete { path, .. } => Intent::Delete { path: path.clone() },
+                TxnOp::Move { from, to, .. } => Intent::Move {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                TxnOp::MoveDir { from, to } => Intent::MoveDir {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            })
+            .collect();
+        let ids = self.expect(&intents);
+        let out = self.commit_ops(lock, ops);
+        if out.is_err() {
+            self.forget(&ids);
+        }
+        out
+    }
+
+    fn commit_ops(
         &mut self,
         lock: &vaultdb_write::VaultLock,
         ops: &[TxnOp],

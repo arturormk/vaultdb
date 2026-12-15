@@ -1,6 +1,6 @@
 //! `vaultdb`: index, query, search, read and edit a vault from the command line.
 //!
-//! Index, query, search and info bring the index up to date first (cheap when
+//! Index, query, changes, search and info bring the index up to date first (cheap when
 //! little has changed), so results always reflect the files on disk (C1).
 //! Writes go through the engine: verified against a revision, never silently
 //! overwriting an external change (C12), and visible to the next query.
@@ -18,7 +18,9 @@ use vaultdb_engine::{
     BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, MoveOptions, Op, Options,
     Params, Value, Vault, Written,
 };
-use vaultdb_server::ops::{AttachOut, BatchArgs, BodyEditArg, DeleteOut, MoveOut, ReplaceFileOut};
+use vaultdb_server::ops::{
+    AttachOut, BatchArgs, BodyEditArg, ChangesArgs, DeleteOut, MoveOut, ReplaceFileOut,
+};
 
 #[derive(Parser)]
 #[command(
@@ -84,6 +86,22 @@ enum Cmd {
         /// an object, e.g. '[1000, "active"]'. They are never part of the SQL text.
         #[arg(long, value_name = "JSON")]
         params: Option<String>,
+    },
+    /// Changes to the vault's files after a cursor: created, modified,
+    /// deleted, moved. Without --since, prints the current cursor.
+    Changes {
+        /// The cursor a previous call printed.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only changes in this folder and its subfolders.
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+        /// When nothing changed yet, wait up to this many seconds (at most
+        /// 60) for a change.
+        #[arg(long, default_value_t = 0.0)]
+        wait: f64,
     },
     /// Full-text search: words, "phrases", a OR b, -exclude, prefix*.
     Search {
@@ -427,7 +445,12 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let mut vault = Vault::open(&cli.vault, opts)?;
     let reads_index = matches!(
         cli.cmd,
-        Cmd::Index { .. } | Cmd::Query { .. } | Cmd::Search { .. } | Cmd::Grep { .. } | Cmd::Info
+        Cmd::Index { .. }
+            | Cmd::Query { .. }
+            | Cmd::Changes { .. }
+            | Cmd::Search { .. }
+            | Cmd::Grep { .. }
+            | Cmd::Info
     );
     let report = if reads_index {
         let full = matches!(cli.cmd, Cmd::Index { full: true, .. });
@@ -511,6 +534,71 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     String::new()
                 };
                 writeln!(out, "{n} row{}{more}", if n == 1 { "" } else { "s" })?;
+            }
+        }
+        Cmd::Changes {
+            since,
+            folder,
+            limit,
+            wait,
+        } => {
+            let args = ChangesArgs {
+                since,
+                folder,
+                limit: Some(limit),
+                wait: Some(wait),
+            };
+            let wait = vaultdb_server::ops::wait_of(&args).map_err(|f| f.message)?;
+            let deadline = std::time::Instant::now() + wait;
+            // No watcher here: sync now and then until something changed.
+            let c = loop {
+                let c = vaultdb_server::ops::changes(&mut vault, args.clone())
+                    .map_err(|f| f.message)?;
+                if !c.changes.is_empty()
+                    || c.reset
+                    || args.since.is_none()
+                    || std::time::Instant::now() >= deadline
+                {
+                    break c;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                vault.sync(false)?;
+            };
+            if cli.format == Format::Json {
+                writeln!(out, "{}", serde_json::to_value(&c)?)?;
+            } else {
+                let cols: Vec<String> = ["seq", "kind", "path", "old_path", "origin", "at"]
+                    .map(String::from)
+                    .to_vec();
+                let rows: Vec<Vec<String>> = c
+                    .changes
+                    .iter()
+                    .map(|x| {
+                        vec![
+                            x.seq.to_string(),
+                            x.kind.clone(),
+                            safe(&x.path),
+                            x.old_path.as_deref().map(safe).unwrap_or_default(),
+                            x.origin.clone(),
+                            x.at.clone(),
+                        ]
+                    })
+                    .collect();
+                if !rows.is_empty() {
+                    table(out, &cols, &rows)?;
+                }
+                if c.reset {
+                    writeln!(
+                        out,
+                        "reset: the cursor cannot be continued; read the vault again, then use the new cursor"
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "cursor {}{}",
+                    c.cursor,
+                    if c.more { " (more)" } else { "" }
+                )?;
             }
         }
         Cmd::Search {

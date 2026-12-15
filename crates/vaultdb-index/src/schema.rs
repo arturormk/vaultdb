@@ -7,7 +7,7 @@
 //! [`VERSION`] or the analyzer changes, the index file is deleted and rebuilt.
 
 /// Bump when the schema or the meaning of any stored value changes.
-pub const VERSION: &str = "3";
+pub const VERSION: &str = "4";
 
 /// Stemmers and their version: a change means different tokens (D3).
 pub fn analyzer_version() -> String {
@@ -71,6 +71,16 @@ CREATE VIRTUAL TABLE docs_fts USING fts5(title, props, body, tokenize = 'vaultdb
                                          content = '', contentless_delete = 1);
 CREATE VIRTUAL TABLE sections_fts USING fts5(heading, body, tokenize = 'vaultdb en es');
 CREATE VIRTUAL TABLE fts_vocab USING fts5vocab(docs_fts, row);
+
+-- The change log (D31): what each sync found changed, read with a cursor
+-- (`changes`). AUTOINCREMENT: numbers are never reused after pruning.
+CREATE TABLE changes_t (seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
+                        path TEXT NOT NULL, old_path TEXT, revision TEXT, previous_revision TEXT,
+                        origin TEXT NOT NULL);
+-- Writes VaultDB is about to make, so the sync that finds them records
+-- them as VaultDB's (and pairs its moves exactly).
+CREATE TABLE intents_t (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, path TEXT NOT NULL,
+                        old_path TEXT, revision TEXT, at_ns INTEGER NOT NULL);
 
 -- User-facing relations (§15).
 CREATE VIEW files AS

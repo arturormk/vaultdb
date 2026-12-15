@@ -1026,3 +1026,324 @@ fn rebuilding_under_an_open_index_keeps_one_file() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+/// The changes after `since`, as (kind, path, old_path, origin).
+/// kind, path, old path, origin.
+type Ev = (String, String, Option<String>, String);
+
+fn log(ix: &Index, since: &str) -> (Vec<Ev>, String) {
+    let c = ix.changes(Some(since), None, 1000).unwrap();
+    assert!(!c.reset && !c.more, "{c:?}");
+    let rows = c
+        .changes
+        .into_iter()
+        .map(|c| (c.kind, c.path, c.old_path, c.origin))
+        .collect();
+    (rows, c.cursor)
+}
+
+fn ev(kind: &str, path: &str, old: Option<&str>, origin: &str) -> Ev {
+    (
+        kind.into(),
+        path.into(),
+        old.map(String::from),
+        origin.into(),
+    )
+}
+
+#[test]
+fn change_log_records_what_each_sync_found() {
+    let v = Vault::new("links-vault", "changes");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    // The first sync is the starting point: nothing recorded.
+    let start = ix.changes(None, None, 10).unwrap();
+    assert!(start.changes.is_empty() && !start.reset);
+    let (rows, cur) = log(&ix, &start.cursor);
+    assert!(rows.is_empty());
+    assert_eq!(cur, start.cursor);
+
+    // Created, modified (with both revisions), deleted.
+    v.write("New.md", "# New\n");
+    ix.sync(false).unwrap();
+    v.write("Home.md", "# Home, rewritten at a different length\n");
+    std::fs::remove_file(v.0.join("People/Ana.md")).unwrap();
+    ix.sync(false).unwrap();
+    let c = ix.changes(Some(&start.cursor), None, 1000).unwrap();
+    let kinds: Vec<(&str, &str)> = c
+        .changes
+        .iter()
+        .map(|c| (c.kind.as_str(), c.path.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("created", "New.md"),
+            ("modified", "Home.md"),
+            ("deleted", "People/Ana.md")
+        ]
+    );
+    assert!(c.changes.iter().all(|c| c.origin == "external"));
+    let home = &c.changes[1];
+    assert!(home.revision.is_some() && home.previous_revision.is_some());
+    assert_ne!(home.revision, home.previous_revision);
+    assert!(c.changes[2].revision.is_none() && c.changes[2].previous_revision.is_some());
+    assert!(c.changes[0].previous_revision.is_none());
+    let cur = c.cursor;
+
+    // Seqs increase; a save with the same content records nothing.
+    assert!(c.changes.windows(2).all(|w| w[0].seq < w[1].seq));
+    let same = std::fs::read(v.0.join("Home.md")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(v.0.join("Home.md"), same).unwrap();
+    ix.sync(false).unwrap();
+    let (rows, cur2) = log(&ix, &cur);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert_eq!(cur2, cur);
+
+    // A rename outside VaultDB is one move, with the old path.
+    std::fs::rename(v.0.join("New.md"), v.0.join("Projects/Renamed.md")).unwrap();
+    ix.sync(false).unwrap();
+    let (rows, cur) = log(&ix, &cur);
+    assert_eq!(
+        rows,
+        [ev(
+            "moved",
+            "Projects/Renamed.md",
+            Some("New.md"),
+            "external"
+        )]
+    );
+
+    // A folder renamed outside VaultDB: one move per file, even for files
+    // with identical content (paired by name).
+    v.write("Twins/a.md", "same\n");
+    v.write("Twins/b.md", "same\n");
+    ix.sync(false).unwrap();
+    let (_, cur) = log(&ix, &cur);
+    std::fs::rename(v.0.join("Twins"), v.0.join("Pairs")).unwrap();
+    ix.sync(false).unwrap();
+    let (rows, cur) = log(&ix, &cur);
+    assert_eq!(
+        rows,
+        [
+            ev("moved", "Pairs/a.md", Some("Twins/a.md"), "external"),
+            ev("moved", "Pairs/b.md", Some("Twins/b.md"), "external"),
+        ]
+    );
+
+    // Identical files moved to new names in one sync: which went where is
+    // unknowable, so deletions and creations, not guessed moves.
+    std::fs::rename(v.0.join("Pairs/a.md"), v.0.join("Pairs/x.md")).unwrap();
+    std::fs::rename(v.0.join("Pairs/b.md"), v.0.join("Pairs/y.md")).unwrap();
+    ix.sync(false).unwrap();
+    let (rows, cur) = log(&ix, &cur);
+    assert_eq!(
+        rows,
+        [
+            ev("deleted", "Pairs/a.md", None, "external"),
+            ev("deleted", "Pairs/b.md", None, "external"),
+            ev("created", "Pairs/x.md", None, "external"),
+            ev("created", "Pairs/y.md", None, "external"),
+        ]
+    );
+
+    // A folder filter keeps moves into or out of the folder.
+    std::fs::rename(v.0.join("Pairs/x.md"), v.0.join("Moved-out.md")).unwrap();
+    v.write("Elsewhere.md", "elsewhere\n");
+    ix.sync(false).unwrap();
+    let f = ix.changes(Some(&cur), Some("Pairs/"), 100).unwrap();
+    let paths: Vec<&str> = f.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["Moved-out.md"]);
+    // The cursor passes the filtered-out change too.
+    let (rows, _) = log(&ix, &f.cursor);
+    assert!(rows.is_empty());
+
+    // Paging with limit: `more`, and the cursor continues after the page.
+    let p = ix.changes(Some(&start.cursor), None, 2).unwrap();
+    assert!(p.more && p.changes.len() == 2);
+    let rest = ix.changes(Some(&p.cursor), None, 1000).unwrap();
+    assert_eq!(rest.changes[0].seq, p.changes[1].seq + 1);
+}
+
+#[test]
+fn change_log_labels_vaultdb_writes() {
+    use vaultdb_index::Intent;
+    let v = Vault::new("links-vault", "intents");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let cur = ix.changes(None, None, 1).unwrap().cursor;
+    let rev = |text: &str| vaultdb_core::revision(text.as_bytes());
+
+    // Announced writes are VaultDB's; so are the conflict copies it makes.
+    ix.expect(&[Intent::Write {
+        path: "Own.md".into(),
+        revision: rev("own\n"),
+    }])
+    .unwrap();
+    v.write("Own.md", "own\n");
+    // Announced, but another program wrote other content: external.
+    ix.expect(&[Intent::Write {
+        path: "Theirs.md".into(),
+        revision: rev("mine\n"),
+    }])
+    .unwrap();
+    v.write("Theirs.md", "theirs\n");
+    v.write("Home.conflict.20261215T100000Z.md", "kept\n");
+    // A move VaultDB made, with the content written on the way: a move.
+    ix.expect(&[Intent::Move {
+        from: "Projects/Beta.md".into(),
+        to: "Archive/Beta.md".into(),
+    }])
+    .unwrap();
+    std::fs::rename(v.0.join("Projects/Beta.md"), v.0.join("Archive/Beta.md")).unwrap();
+    std::fs::write(
+        v.0.join("Archive/Beta.md"),
+        "rewritten links, longer than before\n",
+    )
+    .unwrap();
+    // A move into the trash, which is not indexed: a deletion.
+    ix.expect(&[Intent::Move {
+        from: "People/Ana.md".into(),
+        to: ".trash/People/Ana.md".into(),
+    }])
+    .unwrap();
+    std::fs::create_dir_all(v.0.join(".trash/People")).unwrap();
+    std::fs::rename(v.0.join("People/Ana.md"), v.0.join(".trash/People/Ana.md")).unwrap();
+    // A delete and a create with the same content are not taken for a move.
+    let readme = std::fs::read_to_string(v.0.join("README.md")).unwrap();
+    ix.expect(&[
+        Intent::Delete {
+            path: "README.md".into(),
+        },
+        Intent::Write {
+            path: "README2.md".into(),
+            revision: rev(&readme),
+        },
+    ])
+    .unwrap();
+    std::fs::remove_file(v.0.join("README.md")).unwrap();
+    v.write("README2.md", &readme);
+    // Withdrawn: the write did not happen, so a later one is external.
+    let ids = ix
+        .expect(&[Intent::Write {
+            path: "Later.md".into(),
+            revision: rev("later\n"),
+        }])
+        .unwrap();
+    ix.forget(&ids).unwrap();
+    v.write("Later.md", "later\n");
+    ix.sync(false).unwrap();
+
+    let (rows, cur) = log(&ix, &cur);
+    assert_eq!(
+        rows,
+        [
+            ev(
+                "moved",
+                "Archive/Beta.md",
+                Some("Projects/Beta.md"),
+                "vaultdb"
+            ),
+            ev(
+                "created",
+                "Home.conflict.20261215T100000Z.md",
+                None,
+                "vaultdb"
+            ),
+            ev("created", "Later.md", None, "external"),
+            ev("created", "Own.md", None, "vaultdb"),
+            ev("deleted", "People/Ana.md", None, "vaultdb"),
+            ev("deleted", "README.md", None, "vaultdb"),
+            ev("created", "README2.md", None, "vaultdb"),
+            ev("created", "Theirs.md", None, "external"),
+        ]
+    );
+
+    // A folder VaultDB moved: every file in it, as VaultDB's moves.
+    ix.expect(&[Intent::MoveDir {
+        from: "Projects".into(),
+        to: "Old/Projects".into(),
+    }])
+    .unwrap();
+    std::fs::create_dir_all(v.0.join("Old")).unwrap();
+    std::fs::rename(v.0.join("Projects"), v.0.join("Old/Projects")).unwrap();
+    ix.sync(false).unwrap();
+    let (rows, _) = log(&ix, &cur);
+    assert!(!rows.is_empty());
+    for (kind, path, old, origin) in &rows {
+        assert_eq!(
+            (kind.as_str(), origin.as_str()),
+            ("moved", "vaultdb"),
+            "{rows:?}"
+        );
+        assert_eq!(Some(path.replacen("Old/", "", 1)), old.clone());
+    }
+}
+
+#[test]
+fn change_log_cursors_reset_when_they_cannot_continue() {
+    let v = Vault::new("links-vault", "reset");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let start = ix.changes(None, None, 1).unwrap().cursor;
+    v.write("A.md", "a\n");
+    ix.sync(false).unwrap();
+    let after = ix.changes(Some(&start), None, 10).unwrap();
+    assert_eq!(after.changes.len(), 1);
+
+    // Not a cursor: refused.
+    for bad in ["", "12", "x:y", ":3", "abc:-1"] {
+        assert!(ix.changes(Some(bad), None, 10).is_err(), "{bad:?}");
+    }
+    // Another log's cursor, or one from the future: reset, with the current cursor.
+    let other = ix.changes(Some("0123456789abcdef:0"), None, 10).unwrap();
+    assert!(other.reset && other.changes.is_empty());
+    assert_eq!(other.cursor, after.cursor);
+    let (id, seq) = after.cursor.rsplit_once(':').unwrap();
+    let future = format!("{id}:{}", seq.parse::<i64>().unwrap() + 5);
+    assert!(ix.changes(Some(&future), None, 10).unwrap().reset);
+
+    // Events past their age are pruned at the next sync; cursors before
+    // them reset, the current one continues.
+    {
+        let db = rusqlite::Connection::open(v.0.join(".vaultdb/index.sqlite")).unwrap();
+        db.execute("UPDATE changes_t SET at = '2000-01-01T00:00:00Z'", [])
+            .unwrap();
+    }
+    ix.sync(false).unwrap();
+    assert!(ix.changes(Some(&start), None, 10).unwrap().reset);
+    let now = ix.changes(Some(&after.cursor), None, 10).unwrap();
+    assert!(!now.reset && now.changes.is_empty());
+    v.write("B.md", "b\n");
+    ix.sync(false).unwrap();
+    assert_eq!(
+        ix.changes(Some(&after.cursor), None, 10)
+            .unwrap()
+            .changes
+            .len(),
+        1
+    );
+    drop(ix);
+
+    // A rebuilt index has a new log: every old cursor resets, and the
+    // rebuild itself records nothing.
+    let mut ix = Index::open(
+        &v.0,
+        Options {
+            rebuild: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ix.sync(false).unwrap();
+    let r = ix.changes(Some(&after.cursor), None, 10).unwrap();
+    assert!(r.reset);
+    assert_ne!(r.cursor.split(':').next(), after.cursor.split(':').next());
+    assert!(
+        ix.changes(Some(&r.cursor), None, 10)
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+}

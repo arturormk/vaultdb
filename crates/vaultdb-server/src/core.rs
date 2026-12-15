@@ -13,6 +13,10 @@ type Job = Box<dyn FnOnce(&mut Vault) + Send>;
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::Sender<Job>,
+    /// The number of syncs the engine has completed: it changes after
+    /// every sync (a write's or the watcher's), which is when the change
+    /// log may have grown. Long polls wait on it.
+    syncs: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Handle {
@@ -28,6 +32,11 @@ impl Handle {
             }))
             .expect("engine thread stopped");
         rx.await.expect("engine thread dropped a reply")
+    }
+
+    /// Something to wait on for the next sync.
+    pub fn syncs(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.syncs.clone()
     }
 
     /// Same, for plain threads (the watcher).
@@ -54,6 +63,7 @@ pub fn start(
     let root = root.to_path_buf();
     let (tx, rx) = mpsc::channel::<Job>();
     let (ready_tx, ready_rx) = mpsc::channel();
+    let (syncs_tx, syncs) = tokio::sync::watch::channel(0u64);
     std::thread::Builder::new()
         .name("vaultdb-engine".into())
         .spawn(move || {
@@ -70,6 +80,10 @@ pub fn start(
             };
             for job in rx {
                 job(&mut vault);
+                let n = vault.syncs();
+                if n != *syncs_tx.borrow() {
+                    syncs_tx.send_replace(n);
+                }
             }
         })
         .map_err(|e| vaultdb_engine::Error::Io {
@@ -77,5 +91,5 @@ pub fn start(
             source: e,
         })?;
     let (root, report) = ready_rx.recv().expect("engine thread failed to start")?;
-    Ok((Handle { tx }, root, report))
+    Ok((Handle { tx, syncs }, root, report))
 }

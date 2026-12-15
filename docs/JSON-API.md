@@ -23,7 +23,7 @@ additions, and `GET /api` reports the server's version: see
 - [Files and images](#files-and-images): `GET /files/<path>`, range requests,
   scaled images, [signed links](#signed-links) for browsers, uploads with `PUT`,
   [resumable uploads (tus)](#resumable-uploads-tus)
-- [Operations](#operations): [reading](#reading) · [writing notes](#writing-notes) ·
+- [Operations](#operations): [reading](#reading) · [following changes](#following-changes) · [writing notes](#writing-notes) ·
   [moving and deleting](#moving-and-deleting) · [several changes at once](#batch) ·
   [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
@@ -463,6 +463,7 @@ new tus.Upload(file, {
 | [`read_notes`](#read_notes) | read | Up to 20 files in one call. |
 | [`read_file`](#read_file) | read | An image, scaled, as base64. |
 | [`sign_url`](#signed-links) | read | A link a browser can open without the token. |
+| [`changes`](#changes) | read | What changed since a cursor: created, modified, deleted, moved. Can wait for a change. |
 | [`update_properties`](#update_properties) | write | Set and remove frontmatter properties. |
 | [`edit_body`](#edit_body) | write | Targeted edits to a note's body. |
 | [`create_note`](#create_note) | write | A new note, never replacing anything. |
@@ -693,6 +694,86 @@ which sends bytes instead of base64.
 
 `scaled` is false when the image already fit and the original came back.
 Any other file is a 400 that points to `read_note`.
+
+### Following changes
+
+#### `changes`
+
+The vault's files as they change: notes and attachments created, modified,
+deleted or moved, by VaultDB or by any other program (Obsidian, an editor,
+a sync tool, `git`). Each change has a number; a **cursor** marks a
+position, and a call returns the changes after it.
+
+| Argument | Type | |
+|---|---|---|
+| `since` | string | The `cursor` a previous call returned. Leave it out to get the current cursor, without changes: the point to follow from. |
+| `folder` | string | Only changes in this folder and its subfolders. A move counts if its old or its new path is in it. |
+| `limit` | integer | Maximum changes. Default 500, at most 1000. |
+| `wait` | number | When there is no change yet, wait up to this many seconds for one, then answer (empty if none came). Default 0, at most 60. |
+
+```json
+{"since": "3e79151c7f75bc91:41", "wait": 30}
+```
+```json
+{"changes": [
+  {"seq": 42, "kind": "moved", "path": "Archive/Beta.md", "old_path": "Projects/Beta.md",
+   "revision": "blake3:1121…", "previous_revision": "blake3:1121…", "origin": "vaultdb",
+   "at": "2026-12-15T19:46:56Z"},
+  {"seq": 43, "kind": "modified", "path": "Home.md", "old_path": null,
+   "revision": "blake3:2dbd…", "previous_revision": "blake3:7fc4…", "origin": "external",
+   "at": "2026-12-15T19:47:10Z"}],
+ "cursor": "3e79151c7f75bc91:43", "more": false, "reset": false}
+```
+
+| Field | |
+|---|---|
+| `kind` | `created`, `modified` (the content changed), `deleted`, or `moved` (`old_path` is where it was). |
+| `revision`, `previous_revision` | The content after and before. `null` after a deletion and before a creation. A move can change the content too: VaultDB rewrites a moved note's relative links. |
+| `origin` | `vaultdb` for a change made through VaultDB (any interface, any VaultDB process), `external` for everything else. |
+| `at` | When VaultDB saw the change (UTC). Changes seen in one sync share it. |
+| `cursor` | Pass it as `since` next time. It moves past changes `folder` filtered out. |
+| `more` | More changes are waiting than `limit` allowed: call again at once. |
+| `reset` | `since` cannot be continued: see below. |
+
+A client follows the vault like this:
+
+1. Call `changes` with no arguments and keep the `cursor`.
+2. Read what it needs (`query`, `read_note`).
+3. Call `changes` with `since` and a `wait`, apply what comes back, keep the
+   new `cursor`, and repeat. A change already seen in step 2 may come back
+   once; applying it again does no harm.
+4. On `reset`, go back to step 2 with the returned cursor.
+
+Where changes come from:
+
+- **The log is in the index**, filled by the same sync that keeps the
+  index current: after every write, and when the file watcher sees the
+  vault change (about 0.1–1 s later). Changes made while no server ran are
+  recorded at the next start.
+- **A save that leaves the content unchanged is not a change.** Neither is
+  anything outside the vault: hidden folders, `.trash/`, `node_modules`,
+  `__pycache__`.
+- **Moves outside VaultDB** (a file manager, `mv`, Obsidian, `git mv`)
+  appear as one path gone and one new. They are reported as `moved` when
+  their content is the same and nothing else makes the pairing ambiguous.
+  Otherwise, as when several files with identical content move at once to
+  new names, they come as `deleted` and `created`. Moves through VaultDB are
+  always `moved`.
+- **Every change is one that happened**, and changes come in the order
+  VaultDB saw them. Short-lived files are included if a sync saw them,
+  such as an editor's swap or backup file during a save (vim's `.Note.md.swp`
+  and `Note.md~`), which then come back as `deleted`.
+
+`reset` comes when the index was rebuilt (the log is part of the index and
+is rebuilt empty, C1), when the changes after `since` are no longer kept
+(changes are kept for 7 days, and at most the last 100,000), or for a
+cursor of another vault. The changes in between are unknown, so read the
+state again (step 2). A `since` that is not a cursor at all is a 400.
+
+With `wait`, the server answers as soon as a change arrives, or when the
+wait runs out, with no change and the same cursor. Waiting takes no
+engine time, so many clients can wait at once. With `vaultdb serve
+--no-watch`, only changes made through VaultDB arrive while waiting.
 
 ### Writing notes
 
@@ -1045,15 +1126,9 @@ large files over a connection that may break, use a tus client instead
 
 - **Local only.** The server serves loopback addresses only, and clients
   must run as a user who can read the token file.
-- **No change notifications.** The index stays current, but clients can't
-  subscribe to changes. To react to edits, poll. `modified` is UTC text
-  such as `2026-12-14T21:07:05Z`, so it compares as text:
-
-  ```sql
-  SELECT path, revision, modified FROM documents WHERE modified > '2026-12-14T21:00:00Z'
-  ```
-
-  Or compare the revisions you hold.
+- **Changes are polled, not pushed.** [`changes`](#changes) with `wait`
+  answers as soon as something changes, but there is no stream to
+  subscribe to (no server-sent events or WebSocket).
 - **One writer at a time.** Writes are serialized, and a write can wait up to
   10 s for the vault lock before returning 503.
 - **Large files are hashed.** The first request for a version of a file

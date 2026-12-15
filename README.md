@@ -110,7 +110,7 @@ vaultdb [-C <vault>] [--format table|json] <command> ...
 | `--index <file>` | Where the index lives. Default `<vault>/.vaultdb/index.sqlite` (env `VAULTDB_INDEX`). |
 | `--include-hidden <names>` | Hidden folders that belong to the vault, comma-separated. Default `.agents` (env `VAULTDB_INCLUDE_HIDDEN`). |
 
-Commands that read the index (`index`, `query`, `search`, `info`) first bring
+Commands that read the index (`index`, `query`, `changes`, `search`, `info`) first bring
 it up to date. That is cheap: unchanged files are skipped by size and
 modification time, so it takes ~30 ms on a vault of 2,000 files.
 
@@ -121,6 +121,7 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 | `vaultdb index [--full] [--rebuild]` | Update the index and report what changed. `--full` re-hashes every file; `--rebuild` starts from scratch (safe while a server runs: the new index is built beside the old one and copied in when complete). |
 | `vaultdb info` | Vault and index status: files, notes, frontmatter errors, links, unresolved links, conflict copies. |
 | `vaultdb query "<sql>" [--limit N] [--explain] [--params JSON]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. `--params` gives the values of `?` or `:name` placeholders (see [Values from outside](#values-from-outside-placeholders)). |
+| `vaultdb changes [--since CURSOR] [--folder F] [--limit N] [--wait SECS]` | Files created, modified, deleted or moved since a cursor, each marked `vaultdb` or `external`, then the new cursor. Without `--since`, only the current cursor. `--wait` waits for a change when there is none yet. See [`changes`](docs/JSON-API.md#changes). |
 | `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any] [--params JSON]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
 | `vaultdb grep "<text>" [-E] [-s] [-w "<condition>"] [--context N] [--limit N]` | Lines of notes that contain the text exactly, ignoring case: `-E` for a regular expression, `-s` to match case. A fallback for what search cannot express; see [Grep](#grep). |
 | `vaultdb read <path>... [--body]` | Print files, or with `--body` only the text after their frontmatter. Several files are separated by `==> path <==` lines. With `--format json`: `path`, `revision`, `frontmatter`, `properties`, `body_line`, and `content` or `body`, named as in the API's `read_note` (for several paths, `{notes, errors}`). |
@@ -621,6 +622,7 @@ its real address and token path filled in.
 | `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000) and `params` (values for `?` or `:name` placeholders). |
 | `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
+| `changes` | read | Files created, modified, deleted or moved since a cursor, each marked `vaultdb` or `external`, oldest first. Arguments: `since` (a cursor; leave it out to get the current one), optional `folder`, `limit` and `wait` (seconds, at most 60: wait for a change). `reset` means the cursor cannot be continued: read again, then follow from the new cursor. See [`changes`](docs/JSON-API.md#changes). |
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
 | `read_file` | read | Look at an image (PNG, JPEG, GIF, WebP): the image itself, scaled so its longer side is at most `size` (128–2048, default 1024). Over MCP it is image content, so agents see it. |
 | `sign_url` | read | A link a browser can open without the token: one file (image, video, audio, PDF, …), optionally scaled or pinned to a revision, for an hour by default and a day at most. Needs the HTTP server. |

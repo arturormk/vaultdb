@@ -10,6 +10,7 @@
 //! - [`Index::query`] runs VaultDB SQL (D2), read-only.
 //! - [`Index::search`] runs full-text search (D3).
 
+pub mod changes;
 pub mod fts;
 pub mod schema;
 pub mod sql;
@@ -22,6 +23,7 @@ use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 use serde_json::Value as Json;
 use vaultdb_core::{FileEntry, Resolver, ScanOptions, is_conflict_copy, parse_note, revision};
 
+pub use changes::{Change, Changes, Intent};
 pub use fts::{Group, Hit, Match, SearchResult, Suggestion};
 pub use sql::Params;
 
@@ -139,6 +141,8 @@ pub struct Index {
     /// A rebuild waiting for its first sync. Declared after `conn`, so the
     /// connection closes before the files are removed.
     rebuild: Option<Rebuild>,
+    /// Syncs completed by this `Index` (to wake whoever waits for changes).
+    syncs: u64,
 }
 
 /// An index being rebuilt beside the live one. Other processes (a server, a
@@ -187,11 +191,12 @@ fn create_schema(conn: &mut Connection, root: &Path) -> Result<()> {
     let tx = conn.transaction()?;
     tx.execute_batch(schema::SCHEMA)?;
     tx.execute(
-        "INSERT INTO meta VALUES ('schema', ?1), ('analyzer', ?2), ('vault', ?3)",
+        "INSERT INTO meta VALUES ('schema', ?1), ('analyzer', ?2), ('vault', ?3), ('log_id', ?4)",
         params![
             schema::VERSION,
             schema::analyzer_version(),
-            root.display().to_string()
+            root.display().to_string(),
+            changes::new_log_id(root),
         ],
     )?;
     tx.commit()?;
@@ -341,6 +346,7 @@ impl Index {
                 opts: opts.clone(),
                 rebuilt,
                 rebuild,
+                syncs: 0,
             };
             if current {
                 return Ok(index(conn, false, None));
@@ -464,12 +470,16 @@ impl Index {
         let present: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let paths_changed = files.iter().any(|f| !known.contains_key(&f.path))
             || known.keys().any(|p| !present.contains(p.as_str()));
+        // The first sync of a new index is the change log's starting point.
+        let baseline = meta(&tx, "last_sync").is_none();
+        let mut seen = changes::Seen::default();
 
         // Removed files.
-        for p in known.keys().filter(|p| !present.contains(p.as_str())) {
+        for (p, (_, _, rev)) in known.iter().filter(|(p, _)| !present.contains(p.as_str())) {
             delete_document(&tx, p)?;
             tx.execute("DELETE FROM files_t WHERE path = ?1", [p])?;
             report.removed += 1;
+            seen.removed.push((p.clone(), rev.clone()));
         }
 
         let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
@@ -513,10 +523,16 @@ impl Index {
                 report.touched += 1;
                 continue;
             }
-            if old.is_some() {
-                report.updated += 1;
-            } else {
-                report.added += 1;
+            match old {
+                Some((_, _, before)) => {
+                    report.updated += 1;
+                    seen.modified
+                        .push((f.path.clone(), before.clone(), rev.clone()));
+                }
+                None => {
+                    report.added += 1;
+                    seen.created.push((f.path.clone(), rev.clone()));
+                }
             }
             if let Some(bytes) = content {
                 let text = String::from_utf8_lossy(&bytes);
@@ -529,6 +545,7 @@ impl Index {
         if paths_changed {
             resolve_links(&tx, &resolver, &reindexed)?;
         }
+        changes::record(&tx, seen, baseline)?;
         tx.execute(
             "INSERT INTO meta VALUES ('last_sync', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -539,6 +556,7 @@ impl Index {
             r.get::<_, i64>(0)
         })? as usize;
         tx.commit()?;
+        self.syncs += 1;
         if self.rebuild.is_some() {
             self.finish_rebuild()?;
             // Others may have indexed newer changes into the live file
@@ -549,6 +567,32 @@ impl Index {
         }
         report.elapsed_ms = t0.elapsed().as_millis();
         Ok(report)
+    }
+
+    /// How many syncs this `Index` has completed.
+    pub fn syncs(&self) -> u64 {
+        self.syncs
+    }
+
+    /// Record writes VaultDB is about to make (see [`changes`]). Returns the
+    /// rows to pass to [`Index::forget`] if they do not happen.
+    pub fn expect(&self, intents: &[Intent]) -> Result<Vec<i64>> {
+        changes::expect(&self.conn, intents)
+    }
+
+    /// Withdraw intents whose write did not happen.
+    pub fn forget(&self, ids: &[i64]) -> Result<()> {
+        changes::forget(&self.conn, ids)
+    }
+
+    /// Changes after the cursor `since` (see [`changes`]).
+    pub fn changes(
+        &self,
+        since: Option<&str>,
+        folder: Option<&str>,
+        limit: usize,
+    ) -> Result<Changes> {
+        changes::read(&self.conn, since, folder, limit)
     }
 
     /// Run a VaultDB SQL query (read-only), returning at most `limit` rows.

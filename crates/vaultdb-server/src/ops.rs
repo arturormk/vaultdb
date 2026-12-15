@@ -182,6 +182,97 @@ pub fn query(v: &mut Vault, a: QueryArgs) -> Res<QueryOut> {
     })
 }
 
+// ---------------------------------------------------------------- changes
+
+/// The longest a `changes` call may wait for a change.
+pub const MAX_WAIT_SECS: f64 = 60.0;
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct ChangesArgs {
+    /// The `cursor` a previous call returned. Leave it out (or null) to get
+    /// the current cursor: the point to follow changes from.
+    pub since: Option<String>,
+    /// Only changes to files in this folder and its subfolders, e.g.
+    /// "Projects". A move counts if either its old or its new path is in it.
+    pub folder: Option<String>,
+    /// Maximum changes (default 500, at most 1000).
+    pub limit: Option<i64>,
+    /// When there is no change yet, wait up to this many seconds for one
+    /// (default 0, at most 60): a long poll.
+    pub wait: Option<f64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangeOut {
+    /// Position in the log.
+    pub seq: i64,
+    /// created, modified, deleted or moved.
+    pub kind: String,
+    /// The file (after a move, its new path).
+    pub path: String,
+    /// Before a move, the old path; otherwise null.
+    pub old_path: Option<String>,
+    /// The revision now; null after a deletion.
+    pub revision: Option<String>,
+    /// The revision before; null for a new file.
+    pub previous_revision: Option<String>,
+    /// vaultdb (a write through VaultDB) or external (any other program).
+    pub origin: String,
+    /// When VaultDB saw the change (UTC).
+    pub at: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangesOut {
+    /// Oldest first.
+    pub changes: Vec<ChangeOut>,
+    /// Pass this as `since` in the next call.
+    pub cursor: String,
+    /// More changes are waiting: call again at once with `cursor`.
+    pub more: bool,
+    /// `since` cannot be continued (the index was rebuilt, or its changes are
+    /// no longer kept): read what you need again (query), then continue
+    /// from `cursor`.
+    pub reset: bool,
+}
+
+/// `changes` without waiting: what the log holds now.
+pub fn changes(v: &mut Vault, a: ChangesArgs) -> Res<ChangesOut> {
+    let c = v.changes(a.since.as_deref(), a.folder.as_deref(), limit(a.limit, 500))?;
+    Ok(ChangesOut {
+        changes: c
+            .changes
+            .into_iter()
+            .map(|c| ChangeOut {
+                seq: c.seq,
+                kind: c.kind,
+                path: c.path,
+                old_path: c.old_path,
+                revision: c.revision,
+                previous_revision: c.previous_revision,
+                origin: c.origin,
+                at: c.at,
+            })
+            .collect(),
+        cursor: c.cursor,
+        more: c.more,
+        reset: c.reset,
+    })
+}
+
+/// The `wait` of a `changes` call, checked.
+pub fn wait_of(a: &ChangesArgs) -> Res<std::time::Duration> {
+    match a.wait {
+        None => Ok(std::time::Duration::ZERO),
+        Some(w) if w.is_finite() && w >= 0.0 => {
+            Ok(std::time::Duration::from_secs_f64(w.min(MAX_WAIT_SECS)))
+        }
+        Some(w) => Err(bad(format!(
+            "wait must be a number of seconds from 0 to {MAX_WAIT_SECS}, not {w}"
+        ))),
+    }
+}
+
 // ---------------------------------------------------------------- search
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1544,6 +1635,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
     match op {
         "vault_info" => run(v, args, info),
         "query" => run(v, args, query),
+        "changes" => run(v, args, changes),
         "search" => run(v, args, search),
         "grep" => run(v, args, grep),
         "read_note" => run(v, args, read_note),
@@ -1569,6 +1661,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
 pub const OPERATIONS: &[&str] = &[
     "vault_info",
     "query",
+    "changes",
     "search",
     "grep",
     "read_note",
