@@ -199,8 +199,8 @@ file hasn't changed.
   build): about 45 ms per image the first time at 256 px and 80 ms at
   1024 px, then about 2 ms from the cache.
 - **Limits:** VaultDB doesn't decode images over 16,384 pixels on a side or
-  that would need more than 512 MB, and it handles one file read or decode
-  per CPU at a time. An image it can't decode gives a 400 ("cannot scale …").
+  that would need more than 512 MB. It handles one file read per CPU at a
+  time, and at most 4 image decodes at once. An image it can't decode gives a 400 ("cannot scale …").
   Its bytes can still be fetched without `size`.
 
 ## Operations

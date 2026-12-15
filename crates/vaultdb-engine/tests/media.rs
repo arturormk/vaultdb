@@ -148,6 +148,34 @@ fn only_files_of_the_vault_are_served() {
     assert!(v.file_ref(".agents/AGENTS.md").is_ok());
 }
 
+/// The path is checked on the engine's thread and read later on another:
+/// a symlink swapped in between must not be followed out of the vault.
+#[test]
+fn links_swapped_in_after_the_check_are_not_followed() {
+    let (t, v) = vault("swap");
+    let outside = t.0.with_extension("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+    let _outside = Tmp(outside.clone());
+
+    // The file itself becomes a link.
+    std::fs::write(t.0.join("a.txt"), "a").unwrap();
+    let r = v.file_ref("a.txt").unwrap();
+    std::fs::remove_file(t.0.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), t.0.join("a.txt")).unwrap();
+    assert!(matches!(r.read(None), Err(Error::OutsideVault(_))));
+
+    // A folder on the way becomes a link.
+    std::fs::create_dir_all(t.0.join("dir")).unwrap();
+    std::fs::write(t.0.join("dir/secret.txt"), "mine").unwrap();
+    let r = v.file_ref("dir/secret.txt").unwrap();
+    assert_eq!(r.read(None).unwrap().bytes, b"mine");
+    std::fs::remove_dir_all(t.0.join("dir")).unwrap();
+    std::os::unix::fs::symlink(&outside, t.0.join("dir")).unwrap();
+    assert!(matches!(r.read(None), Err(Error::OutsideVault(_))));
+    assert!(matches!(r.scaled(128, None), Err(Error::OutsideVault(_))));
+}
+
 #[test]
 fn scales_to_the_next_fixed_size_and_caches_the_result() {
     let (t, mut v) = vault("scale");

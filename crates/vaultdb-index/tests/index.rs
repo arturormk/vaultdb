@@ -440,6 +440,38 @@ fn stale_index_is_rebuilt() {
     assert_eq!(ix.sync(false).unwrap().added, 11);
 }
 
+/// Processes that open a vault with no index at the same moment (a server
+/// starting while the CLI queries) must all end up on one index file: none
+/// fails half-way through creating it, and none deletes the file another is
+/// already using.
+#[test]
+fn concurrent_opens_share_one_index() {
+    let v = Vault::new("links-vault", "concurrent");
+    for _round in 0..20 {
+        let _ = std::fs::remove_dir_all(v.0.join(".vaultdb"));
+        let start = std::sync::Barrier::new(8);
+        let mut ixs: Vec<Index> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        Index::open(&v.0, Options::default())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap_or_else(|e| panic!("open: {e}")))
+                .collect()
+        });
+        assert_eq!(ixs.iter().filter(|ix| ix.rebuilt).count(), 1);
+        ixs[0].sync(false).unwrap();
+        for ix in &ixs {
+            assert_eq!(q(ix, "SELECT count(*) FROM files"), vec![json!([11])]);
+        }
+    }
+}
+
 fn rusqlite_open(p: &Path) -> rusqlite::Connection {
     rusqlite::Connection::open(p).unwrap()
 }

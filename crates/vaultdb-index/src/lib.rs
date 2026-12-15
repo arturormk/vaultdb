@@ -168,6 +168,21 @@ fn schema_is_ours(conn: &Connection) -> Result<bool> {
     Ok(schema_objects(conn)? == schema_objects(&fresh)?)
 }
 
+/// An exclusive `flock` on `p`, created if missing (never through a
+/// symlink), held until the file is dropped.
+fn lock_file(p: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = opts.open(p).map_err(io(p))?;
+    file.lock().map_err(io(p))?;
+    Ok(file)
+}
+
 fn is_symlink(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
@@ -210,7 +225,7 @@ impl Index {
                 root.join(".vaultdb").display()
             )));
         }
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        for suffix in ["", "-wal", "-shm", "-journal", ".lock"] {
             let p = PathBuf::from(format!("{}{suffix}", path.display()));
             if is_symlink(&p) {
                 return Err(Error::Unsafe(format!("{} is a symbolic link", p.display())));
@@ -219,6 +234,11 @@ impl Index {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io(dir))?;
         }
+        // One process at a time decides whether the index is current and
+        // creates it if not. Without this, two processes opening a vault with
+        // no index both create the schema (one fails), or one deletes the
+        // file the other has just created and is using.
+        let _creating = lock_file(&PathBuf::from(format!("{}.lock", path.display())))?;
         let mut conn = connect(&path)?;
         let has_meta: bool = conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE name = 'meta'",

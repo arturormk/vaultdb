@@ -3261,6 +3261,7 @@ dependencies = [
  "image",
  "imagesize",
  "infer",
+ "libc",
  "regex",
  "serde_json",
  "thiserror",
@@ -3283,6 +3284,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "frostem",
+ "libc",
  "rusqlite",
  "serde_json",
  "sqlparser",

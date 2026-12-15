@@ -10,9 +10,10 @@
 //! whose revision is no longer in the vault are pruned on sync; deleting the
 //! folder at any time is safe.
 
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
@@ -29,6 +30,9 @@ const SCALABLE: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp
 /// Largest image VaultDB decodes: width and height in pixels, and memory.
 const MAX_SIDE: u32 = 16_384;
 const MAX_ALLOC: u64 = 512 << 20;
+/// At most this many images are decoded at once, whatever the number of
+/// threads asking: each may hold up to [`MAX_ALLOC`] bytes.
+const MAX_DECODES: usize = 4;
 
 const JPEG_QUALITY: u8 = 85;
 
@@ -38,6 +42,8 @@ const JPEG_QUALITY: u8 = 85;
 pub struct FileRef {
     pub path: String,
     full: PathBuf,
+    /// The vault's canonical root: where the file must still be when read.
+    root: PathBuf,
     thumbs: PathBuf,
 }
 
@@ -86,6 +92,7 @@ impl Vault {
         Ok(FileRef {
             path: rel.to_string(),
             full,
+            root: self.root.clone(),
             thumbs: self.thumbs_dir(),
         })
     }
@@ -147,9 +154,8 @@ fn changed(path: &str, expected: &str, current: &str) -> Error {
 impl FileRef {
     /// Read the whole file. With `expected`, it must be at that revision.
     pub fn read(&self, expected: Option<&str>) -> Result<FileBytes> {
-        let (bytes, revision) = vaultdb_write::fsx::read_rev(&self.full)
-            .map_err(io_err(&self.path))?
-            .ok_or_else(|| Error::NotFound(self.path.clone()))?;
+        let bytes = self.read_inside()?;
+        let revision = vaultdb_core::revision(&bytes);
         if let Some(exp) = expected
             && exp != revision
         {
@@ -161,6 +167,48 @@ impl FileRef {
             revision,
             bytes,
         })
+    }
+
+    /// The file's bytes, from the file as it is when opened: the path was
+    /// checked earlier, maybe on another thread, so the final name must not
+    /// be a symbolic link now, and the file opened must still be inside the
+    /// vault (a folder on the way may have been swapped for a link).
+    fn read_inside(&self) -> Result<Vec<u8>> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_NONBLOCK: a FIFO put in its place must not block the thread.
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match opts.open(&self.full) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::NotFound(self.path.clone()));
+            }
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::OutsideVault(self.path.clone()));
+            }
+            Err(e) => return Err(io_err(&self.path)(e)),
+        };
+        #[cfg(target_os = "linux")]
+        let real = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let real = self.full.canonicalize();
+        if !real.map_err(io_err(&self.path))?.starts_with(&self.root) {
+            return Err(Error::OutsideVault(self.path.clone()));
+        }
+        if !file.metadata().map_err(io_err(&self.path))?.is_file() {
+            return Err(Error::Refused(format!("{:?} is not a file", self.path)));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_err(&self.path))?;
+        Ok(bytes)
     }
 
     /// The image scaled so that its longer side is at most `size` pixels,
@@ -206,13 +254,17 @@ impl FileRef {
                 });
             }
         }
-        let img = decode(&f.bytes)
-            .map_err(|e| Error::Refused(format!("cannot scale {:?}: {e}", self.path)))?;
+        let cannot =
+            |e: image::ImageError| Error::Refused(format!("cannot scale {:?}: {e}", self.path));
+        let _slot = DecodeSlot::take();
+        let (img, orientation) = decode(&f.bytes).map_err(cannot)?;
         if img.width().max(img.height()) <= size {
             // The header understated the size: serve the original.
             return Ok(original("fits"));
         }
-        let small = img.resize(size, size, image::imageops::FilterType::Lanczos3);
+        let mut small = shrink(img, size);
+        // Turned after scaling, so the full-size image is never copied.
+        small.apply_orientation(orientation);
         let (bytes, ext, mime) = encode(&small)
             .map_err(|e| Error::Refused(format!("cannot scale {:?}: {e}", self.path)))?;
         // The cache is an optimisation: failing to store an entry is not an error.
@@ -241,7 +293,53 @@ pub fn image_size(requested: u32) -> Result<u32> {
         .unwrap_or(IMAGE_SIZES[IMAGE_SIZES.len() - 1]))
 }
 
-fn decode(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
+/// A place among the [`MAX_DECODES`] images being decoded, held until dropped.
+struct DecodeSlot;
+
+static DECODING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl DecodeSlot {
+    fn take() -> DecodeSlot {
+        let (n, freed) = &DECODING;
+        let mut n = freed
+            .wait_while(n.lock().unwrap_or_else(|e| e.into_inner()), |n| {
+                *n >= MAX_DECODES
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        *n += 1;
+        DecodeSlot
+    }
+}
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        let (n, freed) = &DECODING;
+        *n.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        freed.notify_one();
+    }
+}
+
+/// Scale `img` so that its longer side is `size`. Lanczos works on f32
+/// pixels through an intermediate as wide as its input (16 bytes a pixel):
+/// a cheap area-averaging pass to twice the size first keeps that small, and
+/// frees the full-size image early.
+fn shrink(img: DynamicImage, size: u32) -> DynamicImage {
+    // The final dimensions come from the original's, not the rounded
+    // intermediate's.
+    let (w, h) = (u64::from(img.width()), u64::from(img.height()));
+    let long = w.max(h);
+    let fit = |side: u64| ((side * u64::from(size) + long / 2) / long).max(1) as u32;
+    let (to_w, to_h) = (fit(w), fit(h));
+    let img = if long > 2 * u64::from(size) {
+        img.thumbnail(2 * size, 2 * size)
+    } else {
+        img
+    };
+    img.resize_exact(to_w, to_h, image::imageops::FilterType::Lanczos3)
+}
+
+/// The decoded image and how it must be turned to display upright (EXIF).
+fn decode(bytes: &[u8]) -> image::ImageResult<(DynamicImage, image::metadata::Orientation)> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -250,9 +348,7 @@ fn decode(bytes: &[u8]) -> image::ImageResult<DynamicImage> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
-    let mut img = DynamicImage::from_decoder(decoder)?;
-    img.apply_orientation(orientation);
-    Ok(img)
+    Ok((DynamicImage::from_decoder(decoder)?, orientation))
 }
 
 /// PNG for images with transparency, JPEG for the rest.
