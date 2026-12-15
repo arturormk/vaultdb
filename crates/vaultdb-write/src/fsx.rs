@@ -24,6 +24,28 @@ pub fn read_rev(path: &Path) -> io::Result<Option<(Vec<u8>, String)>> {
     }
 }
 
+/// Revision of a file, streamed (it may be large); `None` if it does not exist.
+pub fn file_rev(path: &Path) -> io::Result<Option<String>> {
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                h.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(format!("blake3:{}", h.finalize().to_hex())))
+}
+
 /// Everything in an open file, from the start.
 pub fn read_fd(f: &mut File) -> io::Result<Vec<u8>> {
     f.seek(io::SeekFrom::Start(0))?;
@@ -135,6 +157,39 @@ pub fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> io::Result<(
     }
     f.write_all(bytes)?;
     f.sync_all()
+}
+
+/// Move the file `from` to `to` (which must not exist), fsynced, with the
+/// permissions of `like` when given, and check that it is at `revision`.
+/// Across filesystems it is copied, then removed. `from` is gone afterwards.
+pub fn place_new(from: &Path, to: &Path, like: Option<&Path>, revision: &str) -> io::Result<()> {
+    match rename_noreplace(from, to) {
+        Ok(()) => {}
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            let mut src = File::open(from)?;
+            let mut dst = OpenOptions::new().write(true).create_new(true).open(to)?;
+            io::copy(&mut src, &mut dst)?;
+            std::fs::remove_file(from)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let f = File::open(to)?;
+    if let Some(m) = like.and_then(|l| std::fs::metadata(l).ok()) {
+        f.set_permissions(m.permissions())?;
+    }
+    f.sync_all()?;
+    let found = file_rev(to)?;
+    if found.as_deref() != Some(revision) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the staged content changed: expected {revision}, found {}",
+                found.unwrap_or_else(|| "nothing".into())
+            ),
+        ));
+    }
+    Ok(())
 }
 
 static TMP: AtomicU64 = AtomicU64::new(0);

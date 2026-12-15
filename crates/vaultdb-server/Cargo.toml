@@ -9,14 +9,18 @@ description = "VaultDB served over MCP (stdio and streamable HTTP) and a local J
 [dependencies]
 axum = "0.8"
 base64 = "0.23.1"
+blake3 = "1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.3.4"
+http-range-header = "1.1.0"
 libc = "0.2.191"
 notify = "9.0.0"
 rmcp = { version = "3.13.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-std", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-std", "signal", "fs", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
 vaultdb-core = { version = "0.1.0", path = "../vaultdb-core" }
 vaultdb-engine = { version = "0.1.0", path = "../vaultdb-engine" }
 vaultdb-index = { version = "0.1.0", path = "../vaultdb-index" }

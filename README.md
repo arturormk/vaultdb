@@ -456,7 +456,8 @@ as an image or a PDF, to the vault.
   call is refused: it never replaces or renames.
 - **Over MCP and the JSON API the bytes travel as base64** in
   `content_base64` (a `data:` URL prefix, line breaks and the URL-safe
-  alphabet are accepted), at most 16 MB of file. The CLI reads a local file.
+  alphabet are accepted), at most 16 MB of file. Larger files go through
+  `PUT /files/<path>` as raw bytes. The CLI reads a local file.
   The server never reads files from your disk on an agent's behalf.
 - **The content must match the extension.** A PNG named `.pdf`, or bytes
   that are not a PDF named `.pdf`, are refused, with what the content really
@@ -580,9 +581,12 @@ The same operations, with the same arguments and results:
 reference, with every operation, error and header, is
 [`docs/JSON-API.md`](docs/JSON-API.md).
 
-`GET /files/<path>` returns any file's bytes, and `?size=N` returns an image
-scaled down (cached in `.vaultdb/thumbs/`, never in the vault). The ETag is
-the file's revision, and `?rev=` pins one. See
+`GET /files/<path>` returns any file's bytes, streamed, with range requests
+so video players can seek. `?size=N` returns an image scaled down (cached
+in `.vaultdb/thumbs/`, never in the vault). The ETag is the file's revision,
+and `?rev=` pins one. `PUT /files/<path>` uploads a file of up to 4 GB as raw
+bytes. It needs `If-None-Match: *` to create or `If-Match: "<revision>"` to
+replace, so nothing is overwritten blindly. See
 [Files and images](docs/JSON-API.md#files-and-images).
 
 ```sh

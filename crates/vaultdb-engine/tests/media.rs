@@ -176,6 +176,67 @@ fn links_swapped_in_after_the_check_are_not_followed() {
     assert!(matches!(r.scaled(128, None), Err(Error::OutsideVault(_))));
 }
 
+/// Files opened for range requests: the revision of the whole content, the
+/// version kept while the path is replaced, and writes in place detected.
+#[test]
+fn open_files_keep_their_version_and_notice_writes_in_place() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let (t, v) = vault("open");
+    let p = t.0.join("assets/clip.bin");
+    std::fs::write(&p, b"0123456789").unwrap();
+    let r = v.file_ref("assets/clip.bin").unwrap();
+    let mut f = r.open(None).unwrap();
+    assert_eq!(f.revision, r.read(None).unwrap().revision);
+    assert_eq!((f.size, f.mime.as_str()), (10, "text/plain; charset=utf-8"));
+    assert!(matches!(
+        r.open(Some("blake3:00")),
+        Err(Error::Changed { .. })
+    ));
+
+    // Replaced by a rename, as VaultDB and most editors save: the open file
+    // is still the old version, whole and unchanged.
+    let tmp = t.0.join("assets/.new");
+    std::fs::write(&tmp, b"abcdefghij").unwrap();
+    std::fs::rename(&tmp, &p).unwrap();
+    f.file.seek(SeekFrom::Start(4)).unwrap();
+    let mut rest = String::new();
+    f.file.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "456789");
+    assert!(f.unchanged());
+
+    // Written in place: noticed. And the new content gets its own revision
+    // at once, even with the same size (nothing stale is remembered).
+    let g = r.open(None).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .write_all(b"ABC")
+        .unwrap();
+    assert!(!g.unchanged());
+    let h = r.open(None).unwrap();
+    assert_ne!(h.revision, g.revision);
+    assert_eq!(h.revision, r.read(None).unwrap().revision);
+
+    // Left alone, its revision is remembered (not hashed again); a later
+    // write in place, of the same size, is still a new version.
+    std::fs::write(&p, b"0123456789").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let a = r.open(None).unwrap();
+    assert_eq!(r.open(None).unwrap().revision, a.revision);
+    assert!(a.unchanged());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .write_all(b"XYZ")
+        .unwrap();
+    assert!(!a.unchanged());
+    let c = r.open(None).unwrap();
+    assert_ne!(c.revision, a.revision);
+    assert_eq!(c.revision, r.read(None).unwrap().revision);
+}
+
 #[test]
 fn scales_to_the_next_fixed_size_and_caches_the_result() {
     let (t, mut v) = vault("scale");

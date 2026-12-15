@@ -6,12 +6,39 @@
 use serde_json::Value as Json;
 use vaultdb_core::Resolver;
 use vaultdb_core::body::{BodyEdit, Target};
-use vaultdb_write::txn::Op as TxnOp;
+use vaultdb_write::txn::{Content, Op as TxnOp};
 
 use crate::{Error, Result, Vault, io_err};
 
 /// The largest attachment VaultDB writes, in bytes.
 pub const MAX_ATTACHMENT: usize = 16 << 20;
+
+/// The largest upload (a file sent whole, streamed to disk), in bytes.
+pub const MAX_UPLOAD: u64 = 4 << 30;
+
+/// Uploads not finished after this long are deleted.
+const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// A file the caller wrote into [`Vault::uploads_dir`], hashed as it was
+/// written, ready to commit with [`Vault::attach_staged`] or
+/// [`Vault::replace_staged`]. Committing consumes it; otherwise the caller
+/// deletes it.
+#[derive(Debug, Clone)]
+pub struct Staged {
+    pub file: std::path::PathBuf,
+    pub revision: String,
+    pub size: u64,
+}
+
+/// The first bytes of a file: enough for every type check.
+fn head(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path)?
+        .take(64 << 10)
+        .read_to_end(&mut b)?;
+    Ok(b)
+}
 
 /// Where to embed a new attachment.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +210,7 @@ impl Vault {
         }
         let mut ops = vec![TxnOp::Create {
             path: rel.to_string(),
-            bytes: bytes.to_vec(),
+            content: bytes.to_vec().into(),
         }];
         let mut embedded = None;
         if let (Some(e), Some(note_full)) = (embed, note_full) {
@@ -228,7 +255,7 @@ impl Vault {
             ops.push(TxnOp::Write {
                 path: e.note.clone(),
                 expected: current,
-                bytes: applied.content.into_bytes(),
+                content: applied.content.into_bytes().into(),
             });
         }
         self.commit(&lock, &ops)?;
@@ -272,12 +299,12 @@ impl Vault {
         let ops = [
             TxnOp::Create {
                 path: kept.clone(),
-                bytes: old,
+                content: old.into(),
             },
             TxnOp::Write {
                 path: rel.to_string(),
                 expected: current.clone(),
-                bytes: bytes.to_vec(),
+                content: bytes.to_vec().into(),
             },
         ];
         self.commit(&lock, &ops)?;
@@ -288,6 +315,164 @@ impl Vault {
             revision: new_rev,
             previous: current,
             size: bytes.len() as u64,
+            mime,
+            previous_kept: kept,
+            linked_from: self.linked_from(rel),
+            index_warning,
+        })
+    }
+
+    /// Where uploads are written before they are committed: in VaultDB's
+    /// operational folder, on the vault's filesystem, so a commit renames
+    /// rather than copies. Created when missing.
+    pub fn uploads_dir(&self) -> Result<std::path::PathBuf> {
+        let d = self.root.join(vaultdb_core::OPS_DIR).join("uploads");
+        std::fs::create_dir_all(&d).map_err(io_err(".vaultdb/uploads"))?;
+        Ok(d)
+    }
+
+    /// Check, before receiving any content, that `rel` is a path an upload
+    /// may be written to.
+    pub fn check_upload_path(&self, rel: &str) -> Result<()> {
+        self.attachment_path(rel).map(|_| ())
+    }
+
+    /// Delete uploads left unfinished for a day (a client that went away).
+    pub fn prune_uploads(&self) -> usize {
+        let dir = self.root.join(vaultdb_core::OPS_DIR).join("uploads");
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_UPLOAD))
+            })
+            .filter(|e| std::fs::remove_file(e.path()).is_ok())
+            .count()
+    }
+
+    fn check_staged(&self, rel: &str, staged: &Staged) -> Result<Option<String>> {
+        if staged.size == 0 {
+            return Err(Error::Refused(format!("{rel:?}: the file is empty")));
+        }
+        if staged.size > MAX_UPLOAD {
+            return Err(Error::Refused(format!(
+                "{rel:?}: {} bytes is over the limit of {} GB",
+                staged.size,
+                MAX_UPLOAD >> 30
+            )));
+        }
+        let head = head(&staged.file).map_err(io_err(rel))?;
+        check_type(rel, &head).map_err(Error::Refused)
+    }
+
+    /// [`Vault::attach`] for an upload staged on disk (any size up to
+    /// [`MAX_UPLOAD`]): create `rel`, never replacing anything.
+    pub fn attach_staged(&mut self, rel: &str, staged: &Staged) -> Result<Attached> {
+        let full = self.attachment_path(rel)?;
+        let mime = self.check_staged(rel, staged)?;
+        let lock = self.lock()?;
+        if std::fs::symlink_metadata(&full).is_ok() {
+            return Err(Error::AlreadyExists(rel.to_string()));
+        }
+        let ops = [TxnOp::Create {
+            path: rel.to_string(),
+            content: Content::Staged {
+                file: staged.file.clone(),
+                revision: staged.revision.clone(),
+            },
+        }];
+        self.commit(&lock, &ops)?;
+        drop(lock);
+        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        Ok(Attached {
+            path: rel.to_string(),
+            revision: staged.revision.clone(),
+            size: staged.size,
+            mime,
+            embedded: None,
+            index_warning,
+        })
+    }
+
+    /// [`Vault::replace_file`] for an upload staged on disk: replace `rel`,
+    /// which must be at revision `expected`, keeping the old version in
+    /// `.trash/`. Neither version passes through memory.
+    pub fn replace_staged(
+        &mut self,
+        rel: &str,
+        staged: &Staged,
+        expected: &str,
+    ) -> Result<Replaced> {
+        let full = self.attachment_path(rel)?;
+        let mime = self.check_staged(rel, staged)?;
+        let lock = self.lock()?;
+        let current = vaultdb_write::fsx::file_rev(&full)
+            .map_err(io_err(rel))?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        let conflict = |current: String| Error::Conflict {
+            path: rel.into(),
+            expected: expected.into(),
+            current: Some(current),
+            proposal: None,
+        };
+        if current != expected {
+            return Err(conflict(current));
+        }
+        if staged.revision == current {
+            return Err(Error::Refused(format!(
+                "{rel:?} already has exactly this content; nothing to replace"
+            )));
+        }
+        // The old version goes to the trash as a copy made now (a reflink
+        // where the filesystem has them), checked against the revision.
+        let old = staged.file.with_extension("old");
+        let _ = std::fs::remove_file(&old);
+        let copied = std::fs::copy(&full, &old)
+            .and_then(|_| vaultdb_write::fsx::file_rev(&old))
+            .map_err(io_err(rel));
+        match copied {
+            Ok(Some(r)) if r == current => {}
+            Ok(r) => {
+                let _ = std::fs::remove_file(&old);
+                return Err(conflict(r.unwrap_or_default()));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&old);
+                return Err(e);
+            }
+        }
+        let kept = self.trash_path(rel, false)?;
+        let ops = [
+            TxnOp::Create {
+                path: kept.clone(),
+                content: Content::Staged {
+                    file: old.clone(),
+                    revision: current.clone(),
+                },
+            },
+            TxnOp::Write {
+                path: rel.to_string(),
+                expected: current.clone(),
+                content: Content::Staged {
+                    file: staged.file.clone(),
+                    revision: staged.revision.clone(),
+                },
+            },
+        ];
+        let done = self.commit(&lock, &ops);
+        let _ = std::fs::remove_file(&old);
+        done?;
+        drop(lock);
+        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        Ok(Replaced {
+            path: rel.to_string(),
+            revision: staged.revision.clone(),
+            previous: current,
+            size: staged.size,
             mime,
             previous_kept: kept,
             linked_from: self.linked_from(rel),

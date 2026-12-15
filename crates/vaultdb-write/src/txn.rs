@@ -41,6 +41,43 @@ use vaultdb_core::revision;
 use crate::VaultLock;
 use crate::fsx;
 
+/// The new content of a file a transaction writes or creates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    /// The bytes, in memory.
+    Bytes(Vec<u8>),
+    /// A file the caller wrote, at `revision`, on the vault's filesystem (an
+    /// upload staged in VaultDB's operational folder): large content that
+    /// never passes through memory. The transaction moves it into place
+    /// (copying it only across filesystems) and checks its revision; it is
+    /// gone afterwards, whether the transaction commits or not.
+    Staged { file: PathBuf, revision: String },
+}
+
+impl Content {
+    pub fn revision(&self) -> String {
+        match self {
+            Content::Bytes(b) => revision(b),
+            Content::Staged { revision, .. } => revision.clone(),
+        }
+    }
+
+    /// Put the content at `tmp` (which must not exist), fsynced, with the
+    /// permissions of `like` when given.
+    fn put(&self, tmp: &Path, like: Option<&Path>) -> io::Result<()> {
+        match self {
+            Content::Bytes(b) => fsx::write_new(tmp, b, like),
+            Content::Staged { file, revision } => fsx::place_new(file, tmp, like, revision),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Content {
+    fn from(b: Vec<u8>) -> Content {
+        Content::Bytes(b)
+    }
+}
+
 /// One change of a transaction. Paths are vault-relative, with `/`.
 /// Ops apply in the order given; a later op sees the result of earlier ones
 /// (a note can be written, then moved).
@@ -50,10 +87,10 @@ pub enum Op {
     Write {
         path: String,
         expected: String,
-        bytes: Vec<u8>,
+        content: Content,
     },
     /// Create a file that must not exist (missing folders are created).
-    Create { path: String, bytes: Vec<u8> },
+    Create { path: String, content: Content },
     /// Delete a file that must be at revision `expected`.
     Delete { path: String, expected: String },
     /// Rename `from` (at revision `expected`) to `to`, which must not exist.
@@ -179,7 +216,7 @@ fn rel_parent(rel: &str) -> &str {
 }
 
 fn cur_rev(p: &Path) -> io::Result<Option<String>> {
-    Ok(fsx::read_rev(p)?.map(|x| x.1))
+    fsx::file_rev(p)
 }
 
 /// Missing folders above `rel`, parents first.
@@ -265,25 +302,25 @@ fn commit_with(
             Op::Write {
                 path,
                 expected,
-                bytes,
+                content,
             } => {
                 let cur = at(&state, path)?;
                 if cur.as_deref() != Some(expected) {
                     return conflict(path, Some(expected), cur);
                 }
-                if revision(bytes) == *expected {
+                if content.revision() == *expected {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!("{path}: a write that changes nothing"),
                     ));
                 }
-                changes.push((path.clone(), Some(revision(bytes))));
+                changes.push((path.clone(), Some(content.revision())));
             }
-            Op::Create { path, bytes } => {
+            Op::Create { path, content } => {
                 if occupied(&state, path) {
                     return conflict(path, None, at(&state, path).ok().flatten());
                 }
-                changes.push((path.clone(), Some(revision(bytes))));
+                changes.push((path.clone(), Some(content.revision())));
             }
             Op::Delete { path, expected } => {
                 let cur = at(&state, path)?;
@@ -342,16 +379,16 @@ fn commit_with(
             Op::Write {
                 path,
                 expected,
-                bytes,
+                content,
             } => Entry {
                 kind: "write",
                 path: path.clone(),
                 to: None,
                 tmp: tmp(path),
                 expected: Some(expected.clone()),
-                new: Some(revision(bytes)),
+                new: Some(content.revision()),
             },
-            Op::Create { path, bytes } => {
+            Op::Create { path, content } => {
                 missing_dirs(vault, path, &mut plan.dirs);
                 Entry {
                     kind: "create",
@@ -359,7 +396,7 @@ fn commit_with(
                     to: None,
                     tmp: tmp(path),
                     expected: None,
-                    new: Some(revision(bytes)),
+                    new: Some(content.revision()),
                 }
             }
             Op::Delete { path, expected } => Entry {
@@ -483,10 +520,8 @@ fn apply(
     dirs.dedup();
     for (i, (op, e)) in ops.iter().zip(&plan.entries).enumerate() {
         match op {
-            Op::Write { path, bytes, .. } => {
-                fsx::write_new(&tmp_of(e), bytes, Some(&join(vault, path)))?
-            }
-            Op::Create { bytes, .. } => fsx::write_new(&tmp_of(e), bytes, None)?,
+            Op::Write { path, content, .. } => content.put(&tmp_of(e), Some(&join(vault, path)))?,
+            Op::Create { content, .. } => content.put(&tmp_of(e), None)?,
             Op::Delete { .. } | Op::Move { .. } | Op::MoveDir { .. } => continue,
         }
         crash(hook, &format!("temp {i}"))?;
@@ -573,7 +608,16 @@ fn apply(
         };
         if let Some((path, current)) = conflict {
             let proposal = match op {
-                Op::Write { path, bytes, .. } | Op::Create { path, bytes } => {
+                // A staged file is gone by now: its sender still has it.
+                Op::Write {
+                    path,
+                    content: Content::Bytes(bytes),
+                    ..
+                }
+                | Op::Create {
+                    path,
+                    content: Content::Bytes(bytes),
+                } => {
                     let c = fsx::conflict_path(&join(vault, path));
                     fsx::write_new(&c, bytes, None)?;
                     Some(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into())
@@ -944,16 +988,16 @@ mod tests {
             Op::Write {
                 path: "a.md".into(),
                 expected: r(OLD[0].1),
-                bytes: b"---\nqty: 2\n---\nA\n".to_vec(),
+                content: b"---\nqty: 2\n---\nA\n".to_vec().into(),
             },
             Op::Write {
                 path: "sub/c.md".into(),
                 expected: r(OLD[2].1),
-                bytes: b"C new\n".to_vec(),
+                content: b"C new\n".to_vec().into(),
             },
             Op::Create {
                 path: "sub/new.md".into(),
-                bytes: b"created\n".to_vec(),
+                content: b"created\n".to_vec().into(),
             },
             Op::Delete {
                 path: "d.md".into(),
@@ -962,7 +1006,7 @@ mod tests {
             Op::Write {
                 path: "m.md".into(),
                 expected: r(OLD[4].1),
-                bytes: b"M [[a]] moved\n".to_vec(),
+                content: b"M [[a]] moved\n".to_vec().into(),
             },
             Op::Move {
                 from: "m.md".into(),
@@ -1103,23 +1147,23 @@ mod tests {
                 vec![
                     Op::Create {
                         path: "Att/2026/new.png".into(),
-                        bytes: b"png bytes".to_vec(),
+                        content: b"png bytes".to_vec().into(),
                     },
                     Op::Write {
                         path: "n.md".into(),
                         expected: r("note\n"),
-                        bytes: b"note\n![[new.png]]\n".to_vec(),
+                        content: b"note\n![[new.png]]\n".to_vec().into(),
                     },
                 ],
                 vec![
                     Op::Create {
                         path: ".trash/img/x.png".into(),
-                        bytes: b"x old".to_vec(),
+                        content: b"x old".to_vec().into(),
                     },
                     Op::Write {
                         path: "img/x.png".into(),
                         expected: r("x old"),
-                        bytes: b"x new".to_vec(),
+                        content: b"x new".to_vec().into(),
                     },
                 ],
             ]
@@ -1160,6 +1204,109 @@ mod tests {
         }
     }
 
+    /// Uploads staged on disk: the replace shape of `replace_staged` (the
+    /// old version copied to the trash, the new one written), crashed after
+    /// every step. The staged files are never left in the vault.
+    #[test]
+    fn staged_content_recovers_from_a_crash_anywhere() {
+        let old: &[(&str, &str)] = &[("img/x.bin", "x old")];
+        let r = |s: &str| revision(s.as_bytes());
+        let plan = |ops: &Path| {
+            let up = ops.join("uploads");
+            std::fs::create_dir_all(&up).unwrap();
+            std::fs::write(up.join("a.old"), "x old").unwrap();
+            std::fs::write(up.join("a.part"), "x new").unwrap();
+            vec![
+                Op::Create {
+                    path: ".trash/img/x.bin".into(),
+                    content: Content::Staged {
+                        file: up.join("a.old"),
+                        revision: r("x old"),
+                    },
+                },
+                Op::Write {
+                    path: "img/x.bin".into(),
+                    expected: r("x old"),
+                    content: Content::Staged {
+                        file: up.join("a.part"),
+                        revision: r("x new"),
+                    },
+                },
+            ]
+        };
+        let (v, ops) = vault("staged-steps");
+        put(&v, old);
+        let before = files(&v);
+        let mut steps = Vec::new();
+        let p = plan(&ops);
+        commit_with(&v, &ops, &lock(&ops), &p, &mut |s| {
+            steps.push(s.to_string());
+            false
+        })
+        .unwrap();
+        let after = files(&v);
+        assert_eq!(
+            after,
+            vec![
+                (".trash/img/x.bin".into(), "x old".into()),
+                ("img/x.bin".into(), "x new".into())
+            ]
+        );
+        assert!(!ops.join("uploads/a.part").exists());
+        let committed = steps.iter().position(|s| s == "committed").unwrap();
+        std::fs::remove_dir_all(&v).unwrap();
+        for (n, step) in steps.iter().enumerate() {
+            if step == "done" {
+                continue;
+            }
+            let (v, ops) = vault(&format!("staged-crash-{n}"));
+            put(&v, old);
+            let p = plan(&ops);
+            let mut i = 0;
+            let e = commit_with(&v, &ops, &lock(&ops), &p, &mut |_| {
+                i += 1;
+                i == n + 1
+            });
+            assert_eq!(e.unwrap_err().to_string(), CRASH);
+            let rec = recover(&v, &ops, &lock(&ops))
+                .unwrap_or_else(|e| panic!("crash after {step}: {e}"));
+            assert!(rec.unresolved.is_empty(), "{step}: {rec:?}");
+            let want = if n < committed { &before } else { &after };
+            assert_eq!(&files(&v), want, "crash after {step}");
+            assert_eq!(journals(&ops), 0);
+            std::fs::remove_dir_all(&v).unwrap();
+        }
+    }
+
+    /// Staged content that is not what its revision says is refused, and
+    /// nothing changes.
+    #[test]
+    fn staged_content_is_checked() {
+        let (v, ops) = vault("staged-check");
+        put(&v, &[("x.bin", "x old")]);
+        std::fs::create_dir_all(ops.join("uploads")).unwrap();
+        let staged = ops.join("uploads/b.part");
+        std::fs::write(&staged, "not what was hashed").unwrap();
+        let e = commit(
+            &v,
+            &ops,
+            &lock(&ops),
+            &[Op::Write {
+                path: "x.bin".into(),
+                expected: revision(b"x old"),
+                content: Content::Staged {
+                    file: staged,
+                    revision: revision(b"x new"),
+                },
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert_eq!(files(&v), vec![("x.bin".into(), "x old".into())]);
+        assert_eq!(journals(&ops), 0);
+        std::fs::remove_dir_all(&v).unwrap();
+    }
+
     fn put(v: &Path, files: &[(&str, &str)]) {
         for (p, c) in files {
             std::fs::create_dir_all(fsx::parent(&v.join(p))).unwrap();
@@ -1195,12 +1342,12 @@ mod tests {
             Op::Write {
                 path: "Home.md".into(),
                 expected: r(old[3].1),
-                bytes: new[3].1.as_bytes().to_vec(),
+                content: new[3].1.as_bytes().to_vec().into(),
             },
             Op::Write {
                 path: "Web/a.md".into(),
                 expected: r(old[0].1),
-                bytes: new[0].1.as_bytes().to_vec(),
+                content: new[0].1.as_bytes().to_vec().into(),
             },
             Op::MoveDir {
                 from: "Web".into(),
@@ -1358,7 +1505,7 @@ mod tests {
         plan.push(Op::Write {
             path: "b.md".into(),
             expected: revision(b"B old\n"),
-            bytes: b"B new\n".to_vec(),
+            content: b"B new\n".to_vec().into(),
         });
         let vv = v.clone();
         let out = commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {

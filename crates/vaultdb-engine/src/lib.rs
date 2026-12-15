@@ -17,9 +17,11 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub use attach::{Attached, Embed, FileInfo, MAX_ATTACHMENT, Replaced, check_type};
+pub use attach::{
+    Attached, Embed, FileInfo, MAX_ATTACHMENT, MAX_UPLOAD, Replaced, Staged, check_type,
+};
 pub use grep::{GrepHit, GrepOptions, GrepResult};
-pub use media::{FileBytes, FileRef, IMAGE_SIZES, ScaledImage, image_size, mime_type};
+pub use media::{FileBytes, FileRef, IMAGE_SIZES, OpenFile, ScaledImage, image_size, mime_type};
 pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
 use serde_json::Value as Json;
 pub use vaultdb_core::relink::Change as LinkChange;
@@ -205,6 +207,7 @@ impl Vault {
             self.pruned = Some(Instant::now());
             // The cache is disposable: a failed prune is retried next time.
             let _ = self.prune_images();
+            self.prune_uploads();
         }
         Ok(report)
     }

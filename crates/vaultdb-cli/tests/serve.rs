@@ -738,13 +738,32 @@ fn http_bytes(
     path: &str,
     headers: &[(&str, &str)],
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    http_req(port, "GET", path, headers, None)
+}
+
+/// [`http_bytes`] with any method, and a body sent with its length.
+fn http_req(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
     req.push_str("\r\n");
     c.write_all(req.as_bytes()).unwrap();
+    if let Some(b) = body {
+        // The server may answer (and close) before reading it all.
+        let _ = c.write_all(b);
+    }
     let mut resp = Vec::new();
     c.read_to_end(&mut resp).unwrap();
     let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -930,4 +949,255 @@ fn files_and_scaled_images_over_http_and_mcp() {
     let (err, msg) = m.call("read_file", json!({"path": "assets/diagram.svg"}));
     assert!(err && msg.as_str().unwrap().contains("read_note"), "{msg}");
     let _ = std::fs::remove_dir_all(&vault);
+}
+
+/// Start `vaultdb serve` on a free port; the guard and the bearer header.
+fn start_http(vault: &Path) -> (KillOnDrop, u16, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server = KillOnDrop(
+        Command::new(BIN)
+            .arg("-C")
+            .arg(vault)
+            .args(["serve", "--port", &port.to_string()])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            TcpStream::connect(("127.0.0.1", port)).is_ok()
+        }),
+        "server did not start"
+    );
+    let token = std::fs::read_to_string(vault.join(".vaultdb/server.token")).unwrap();
+    (server, port, format!("Bearer {}", token.trim()))
+}
+
+#[test]
+fn range_requests() {
+    let vault = vault_copy("ranges");
+    let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(vault.join("assets/clip.bin"), &data).unwrap();
+    let (_server, port, bearer) = start_http(&vault);
+    let get = |range: &[(&str, &str)]| {
+        let mut h = vec![("Authorization", bearer.as_str())];
+        h.extend_from_slice(range);
+        http_bytes(port, "/files/assets/clip.bin", &h)
+    };
+    let n = data.len();
+
+    // The whole file says that ranges are welcome.
+    let (s, h, body) = get(&[]);
+    assert_eq!((s, body.len()), (200, n));
+    assert_eq!(header(&h, "accept-ranges"), Some("bytes"));
+    assert_eq!(header(&h, "content-length"), Some(n.to_string().as_str()));
+    let etag = header(&h, "etag").unwrap().to_string();
+
+    // One range, from the start, and from the end.
+    let (s, h, body) = get(&[("Range", "bytes=10-19")]);
+    assert_eq!(s, 206);
+    assert_eq!(body, &data[10..20]);
+    assert_eq!(
+        header(&h, "content-range"),
+        Some(format!("bytes 10-19/{n}").as_str())
+    );
+    assert_eq!(header(&h, "content-length"), Some("10"));
+    assert_eq!(header(&h, "etag"), Some(etag.as_str()));
+    let (s, _, body) = get(&[("Range", "bytes=99990-")]);
+    assert_eq!((s, body.as_slice()), (206, &data[99_990..]));
+    let (s, _, body) = get(&[("Range", "bytes=-5")]);
+    assert_eq!((s, body.as_slice()), (206, &data[n - 5..]));
+    // Past the end, the last byte included.
+    let (s, h, body) = get(&[("Range", "bytes=99999-200000")]);
+    assert_eq!((s, body.as_slice()), (206, &data[n - 1..]));
+    assert_eq!(
+        header(&h, "content-range"),
+        Some(format!("bytes 99999-99999/{n}").as_str())
+    );
+
+    // Nothing inside the file: 416, saying how long it is.
+    let (s, h, _) = get(&[("Range", "bytes=100000-")]);
+    assert_eq!(s, 416);
+    assert_eq!(
+        header(&h, "content-range"),
+        Some(format!("bytes */{n}").as_str())
+    );
+
+    // Several ranges, a malformed one, or If-Range naming another version:
+    // the whole file.
+    for extra in [
+        vec![("Range", "bytes=0-1,5-6")],
+        vec![("Range", "items=0-1")],
+        vec![("Range", "bytes=0-1"), ("If-Range", "\"blake3:00\"")],
+    ] {
+        let (s, _, body) = get(&extra);
+        assert_eq!((s, body.len()), (200, n), "{extra:?}");
+    }
+    let (s, _, body) = get(&[("Range", "bytes=0-1"), ("If-Range", &etag)]);
+    assert_eq!((s, body.as_slice()), (206, &data[..2]));
+
+    // Pinned to a revision, and revalidated.
+    let rev = etag.trim_matches('"');
+    let (s, _, body) = http_bytes(
+        port,
+        &format!("/files/assets/clip.bin?rev={rev}"),
+        &[("Authorization", &bearer), ("Range", "bytes=0-3")],
+    );
+    assert_eq!((s, body.as_slice()), (206, &data[..4]));
+    assert_eq!(
+        get(&[("If-None-Match", &etag), ("Range", "bytes=0-3")]).0,
+        304
+    );
+
+    // Written into in place while it is sent: the response stops short, so
+    // the client sees a failed transfer, never a mix of two versions. The
+    // client reads slowly, so the server is still sending when the write
+    // lands (far beyond what socket buffers hold).
+    let long: Vec<u8> = (0..40_000_000u32).map(|i| (i % 249) as u8).collect();
+    std::fs::write(vault.join("assets/long.bin"), &long).unwrap();
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        c,
+        "GET /files/assets/long.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: {bearer}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut first = [0u8; 4096];
+    c.read_exact(&mut first).unwrap();
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    std::thread::sleep(Duration::from_millis(200));
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(vault.join("assets/long.bin"))
+            .unwrap();
+        f.write_all_at(b"XXXX", 39_000_000).unwrap();
+    }
+    let mut rest = Vec::new();
+    c.read_to_end(&mut rest).unwrap();
+    let head_len = first.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let got = first.len() - head_len + rest.len();
+    assert!(got < long.len(), "a changed file must not arrive whole");
+
+    // A new version gets a new ETag at once (no stale remembered revision).
+    let mut changed = data.clone();
+    changed[0] ^= 1;
+    std::fs::write(vault.join("assets/clip.bin"), &changed).unwrap();
+    let (_, h, body) = get(&[]);
+    assert_eq!(body, changed);
+    assert_ne!(header(&h, "etag"), Some(etag.as_str()));
+}
+
+#[test]
+fn uploads_with_put() {
+    let vault = vault_copy("uploads");
+    let (_server, port, bearer) = start_http(&vault);
+    let auth = ("Authorization", bearer.as_str());
+    let put = |path: &str, headers: &[(&str, &str)], body: &[u8]| {
+        let mut h = vec![auth];
+        h.extend_from_slice(headers);
+        let (s, h, b) = http_req(port, "PUT", path, &h, Some(body));
+        let json: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        (s, h, json)
+    };
+    let first = photo(64, 48);
+    let create = [("If-None-Match", "*")];
+
+    // Saying nothing about what is expected is refused.
+    let (s, _, out) = put("/files/assets/new.jpg", &[], &first);
+    assert_eq!(s, 428, "{out}");
+    assert!(!vault.join("assets/new.jpg").exists());
+
+    // Create, then the same again: the file exists.
+    let (s, h, out) = put("/files/assets/new.jpg", &create, &first);
+    assert_eq!(s, 201, "{out}");
+    assert_eq!(std::fs::read(vault.join("assets/new.jpg")).unwrap(), first);
+    let rev = out["revision"].as_str().unwrap().to_string();
+    assert_eq!(header(&h, "etag"), Some(format!("\"{rev}\"").as_str()));
+    assert_eq!(out["type"], "image/jpeg");
+    let (s, _, out) = put("/files/assets/new.jpg", &create, &first);
+    assert_eq!((s, out["error"]["kind"].as_str()), (412, Some("conflict")));
+
+    // Replace at the revision from the ETag; a stale one changes nothing.
+    let second = photo(80, 60);
+    let (s, _, out) = put(
+        "/files/assets/new.jpg",
+        &[("If-Match", "\"blake3:00\"")],
+        &second,
+    );
+    assert_eq!(s, 412, "{out}");
+    assert_eq!(std::fs::read(vault.join("assets/new.jpg")).unwrap(), first);
+    let if_match = format!("\"{rev}\"");
+    let (s, _, out) = put("/files/assets/new.jpg", &[("If-Match", &if_match)], &second);
+    assert_eq!(s, 200, "{out}");
+    assert_eq!(std::fs::read(vault.join("assets/new.jpg")).unwrap(), second);
+    assert_eq!(out["previous_revision"], rev.as_str());
+    let kept = out["previous_version"].as_str().unwrap();
+    assert!(kept.starts_with(".trash/"), "{kept}");
+    assert_eq!(std::fs::read(vault.join(kept)).unwrap(), first);
+
+    // Bad requests: a weak or wildcard If-Match, both headers, a note, the
+    // operational folder, content that is not what the name says.
+    for (path, headers, body) in [
+        (
+            "/files/assets/new.jpg",
+            vec![("If-Match", "W/\"x\"")],
+            &second[..],
+        ),
+        (
+            "/files/assets/new.jpg",
+            vec![("If-Match", "*")],
+            &second[..],
+        ),
+        (
+            "/files/assets/x.jpg",
+            vec![("If-Match", "\"a\""), ("If-None-Match", "*")],
+            &second[..],
+        ),
+        ("/files/Notes/new.md", create.to_vec(), b"# hi\n"),
+        ("/files/.vaultdb/x.bin", create.to_vec(), b"x"),
+        ("/files/assets/fake.png", create.to_vec(), &second[..]),
+        ("/files/assets/empty.bin", create.to_vec(), b""),
+    ] {
+        let (s, _, out) = put(path, &headers, body);
+        assert_eq!(s, 400, "{path} {headers:?}: {out}");
+    }
+
+    // Larger than a JSON request may be (24 MB): streamed, not refused.
+    let big: Vec<u8> = (0..30_000_000u32).map(|i| (i % 253) as u8).collect();
+    let (s, _, out) = put("/files/assets/big.bin", &create, &big);
+    assert_eq!(s, 201, "{out}");
+    assert_eq!(std::fs::read(vault.join("assets/big.bin")).unwrap(), big);
+    let (s, _, body) = http_bytes(
+        port,
+        "/files/assets/big.bin",
+        &[auth, ("Range", "bytes=29999990-")],
+    );
+    assert_eq!((s, body.as_slice()), (206, &big[29_999_990..]));
+
+    // Over the limit by its declared length: refused before reading it.
+    let (s, _, _) = http_req(
+        port,
+        "PUT",
+        "/files/assets/huge.bin",
+        &[
+            auth,
+            ("If-None-Match", "*"),
+            ("Content-Length", "5000000000"),
+        ],
+        None,
+    );
+    assert_eq!(s, 413);
+
+    // Nothing is left staged.
+    let staged: Vec<_> = std::fs::read_dir(vault.join(".vaultdb/uploads"))
+        .unwrap()
+        .collect();
+    assert!(staged.is_empty(), "{staged:?}");
 }

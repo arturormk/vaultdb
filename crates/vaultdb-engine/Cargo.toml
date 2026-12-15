@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "VaultDB's engine: one API over the index and verified writes, shared by every interface (C19)."
 
 [dependencies]
+blake3 = "1"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 imagesize = "0.15.0"
 infer = "0.22.0"

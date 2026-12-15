@@ -57,6 +57,128 @@ pub struct FileBytes {
     pub bytes: Vec<u8>,
 }
 
+/// A vault file open for reading in parts (range requests): its revision and
+/// size, from the open file, which keeps reading this version even if the
+/// path is replaced meanwhile (VaultDB and most editors replace files).
+#[derive(Debug)]
+pub struct OpenFile {
+    pub path: String,
+    pub revision: String,
+    pub size: u64,
+    /// MIME type, from the first bytes and the extension.
+    pub mime: String,
+    pub file: std::fs::File,
+    stamp: Stamp,
+}
+
+impl OpenFile {
+    /// Is the open file still the version its revision names? False when a
+    /// program wrote into it in place: what was read since may mix two
+    /// versions. For a file changed within the last moments, whose times
+    /// cannot tell (see [`Stamp`]), this reads the file again and compares
+    /// hashes, so it may take as long as reading it.
+    pub fn unchanged(&self) -> bool {
+        let Ok(now) = Stamp::of(&self.file) else {
+            return false;
+        };
+        if !now.same_version(&self.stamp) {
+            return false;
+        }
+        if self.stamp.settled() {
+            return true;
+        }
+        let mut h = blake3::Hasher::new();
+        let mut buf = vec![0u8; 1 << 16];
+        let mut at = 0u64;
+        loop {
+            use std::os::unix::fs::FileExt;
+            match self.file.read_at(&mut buf, at) {
+                Ok(0) => break,
+                Ok(n) => {
+                    h.update(&buf[..n]);
+                    at += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return false,
+            }
+        }
+        format!("blake3:{}", h.finalize().to_hex()) == self.revision
+    }
+}
+
+/// What identifies one version of a file without reading it: the inode,
+/// size, and modification and change times. Any write changes the change
+/// time, which programs cannot set. Times are only as fine as the kernel's
+/// clock tick, so, as git does for its index ("racy git"), a revision is
+/// remembered only once the file has been left alone for a while: a second
+/// write within the same tick, of the same size, would otherwise go unseen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    nlink: u64,
+}
+
+/// How long a file must be left alone before its revision is remembered.
+const SETTLED: i128 = 2_000_000_000;
+
+/// Remembered revisions; cleared when full rather than tracked by use.
+static REVISIONS: Mutex<Option<std::collections::HashMap<Stamp, String>>> = Mutex::new(None);
+const MAX_REMEMBERED: usize = 4096;
+
+impl Stamp {
+    fn of(f: &std::fs::File) -> io::Result<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = f.metadata()?;
+        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        Ok(Stamp {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime_ns: ns(m.mtime(), m.mtime_nsec()),
+            ctime_ns: ns(m.ctime(), m.ctime_nsec()),
+            nlink: m.nlink(),
+        })
+    }
+
+    /// The same content as `earlier`, as far as the times can tell? Removing
+    /// a name of the file (replacing it by a rename) changes its change time
+    /// and link count, not its content.
+    fn same_version(&self, earlier: &Stamp) -> bool {
+        (self.dev, self.ino, self.size, self.mtime_ns)
+            == (earlier.dev, earlier.ino, earlier.size, earlier.mtime_ns)
+            && (self.ctime_ns == earlier.ctime_ns || self.nlink != earlier.nlink)
+    }
+
+    /// Left alone long enough that a later write must change its times.
+    fn settled(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i128);
+        now - self.ctime_ns.max(self.mtime_ns) >= SETTLED
+    }
+
+    fn remembered(&self) -> Option<String> {
+        let map = REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()?.get(self).cloned()
+    }
+
+    fn remember(&self, revision: &str) {
+        if !self.settled() {
+            return;
+        }
+        let mut map = REVISIONS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(Default::default);
+        if map.len() >= MAX_REMEMBERED {
+            map.clear();
+        }
+        map.insert(*self, revision.to_string());
+    }
+}
+
 /// An image no larger than the size asked for, or the original file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScaledImage {
@@ -174,6 +296,14 @@ impl FileRef {
     /// be a symbolic link now, and the file opened must still be inside the
     /// vault (a folder on the way may have been swapped for a link).
     fn read_inside(&self) -> Result<Vec<u8>> {
+        let mut file = self.open_inside()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_err(&self.path))?;
+        Ok(bytes)
+    }
+
+    /// The file, opened as [`FileRef::read_inside`] describes.
+    fn open_inside(&self) -> Result<std::fs::File> {
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -182,7 +312,7 @@ impl FileRef {
             // O_NONBLOCK: a FIFO put in its place must not block the thread.
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let mut file = match opts.open(&self.full) {
+        let file = match opts.open(&self.full) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::NotFound(self.path.clone()));
@@ -206,9 +336,59 @@ impl FileRef {
         if !file.metadata().map_err(io_err(&self.path))?.is_file() {
             return Err(Error::Refused(format!("{:?} is not a file", self.path)));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(io_err(&self.path))?;
-        Ok(bytes)
+        Ok(file)
+    }
+
+    /// Open the file to read any part of it, without reading it into
+    /// memory. Its revision is the hash of its whole content, computed once
+    /// per version of the file and remembered (see [`Stamp`]). With
+    /// `expected`, the file must be at that revision.
+    pub fn open(&self, expected: Option<&str>) -> Result<OpenFile> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = self.open_inside()?;
+        let mut tries = 0;
+        let (stamp, revision) = loop {
+            let stamp = Stamp::of(&file).map_err(io_err(&self.path))?;
+            if let Some(r) = stamp.remembered() {
+                break (stamp, r);
+            }
+            let mut h = blake3::Hasher::new();
+            file.seek(SeekFrom::Start(0))
+                .and_then(|_| h.update_reader(&mut file).map(|_| ()))
+                .map_err(io_err(&self.path))?;
+            let r = format!("blake3:{}", h.finalize().to_hex());
+            // Changed while it was hashed: the hash may mix two versions.
+            if Stamp::of(&file).map_err(io_err(&self.path))? == stamp {
+                stamp.remember(&r);
+                break (stamp, r);
+            }
+            tries += 1;
+            if tries == 3 {
+                return Err(Error::Interrupted(format!(
+                    "{:?} kept changing while it was read; try again",
+                    self.path
+                )));
+            }
+        };
+        if let Some(exp) = expected
+            && exp != revision
+        {
+            return Err(changed(&self.path, exp, &revision));
+        }
+        let mut head = vec![0u8; 8 << 10];
+        let n = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(&mut head, 0).map_err(io_err(&self.path))?
+        };
+        head.truncate(n);
+        Ok(OpenFile {
+            mime: mime_type(&self.path, &head),
+            path: self.path.clone(),
+            revision,
+            size: stamp.size,
+            stamp,
+            file,
+        })
     }
 
     /// The image scaled so that its longer side is at most `size` pixels,
@@ -406,7 +586,13 @@ pub fn mime_type(path: &str, bytes: &[u8]) -> String {
         "css" => text("text/css"),
         "js" | "mjs" => text("text/javascript"),
         "xml" => "application/xml".into(),
-        _ if std::str::from_utf8(bytes).is_ok() => text("text/plain"),
+        // `bytes` may be only the start of the file: a character cut at the
+        // end still counts as text.
+        _ if std::str::from_utf8(bytes).is_ok()
+            || std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_none()) =>
+        {
+            text("text/plain")
+        }
         _ => "application/octet-stream".into(),
     }
 }

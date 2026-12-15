@@ -84,7 +84,7 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
     axum::Router::new()
         .route("/api", get(api_list))
         .route("/api/{op}", post(api_call))
-        .route("/files/{*path}", get(files::get_file))
+        .route("/files/{*path}", get(files::get_file).put(files::put_file))
         .with_state(Api {
             core: handle,
             log: log.clone(),

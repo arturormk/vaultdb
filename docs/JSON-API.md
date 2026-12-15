@@ -12,7 +12,8 @@ JSON-RPC envelope.
 - [Requests and responses](#requests-and-responses)
 - [Errors](#errors)
 - [Revisions and concurrency](#revisions-and-concurrency)
-- [Files and images](#files-and-images): `GET /files/<path>`, scaled images
+- [Files and images](#files-and-images): `GET /files/<path>`, range requests,
+  scaled images, uploads with `PUT`
 - [Operations](#operations): [reading](#reading) · [writing notes](#writing-notes) ·
   [moving and deleting](#moving-and-deleting) · [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
@@ -71,7 +72,8 @@ user. Remote access is deliberately not offered.
 |---|---|
 | `GET /api` | Lists the operations: `{"operations": [...], "call": "..."}` |
 | `POST /api/<operation>` | Runs an operation. The body is a JSON object of arguments. |
-| `GET /files/<path>` | A file's bytes, or a scaled image. See [Files and images](#files-and-images). |
+| `GET /files/<path>` | A file's bytes (or a range of them), or a scaled image. See [Files and images](#files-and-images). |
+| `PUT /files/<path>` | Upload a file's raw bytes, up to 4 GB. See [Uploading with PUT](#uploading-with-put). |
 
 - Send `Content-Type: application/json`. Without it the server answers 415.
 - An empty body counts as `{}`. Only `vault_info` takes no arguments.
@@ -144,9 +146,11 @@ The design is in `docs/BLUEPRINT_REQUIREMENTS.md` §6, decisions D4 and D8.
 
 ## Files and images
 
-`GET /files/<path>` returns a file's raw bytes, and `?size=` returns an image
-scaled down. Use it for attachments, which the JSON operations only describe:
-it sends bytes rather than base64, and HTTP caches work with it.
+`GET /files/<path>` returns a file's raw bytes, or just a range of them, and
+`?size=` returns an image scaled down. `PUT /files/<path>` uploads one. Use
+them for attachments, which the JSON operations only describe: they send
+bytes rather than base64, files of any size are streamed rather than held in
+memory, and HTTP caches, video players and download tools work with them.
 
 ```sh
 TOKEN=$(cat ~/Notes/.vaultdb/server.token)
@@ -176,7 +180,9 @@ curl -s -H "Authorization: Bearer $TOKEN" -o photo.jpg \
 
 | Header | Value |
 |---|---|
-| `ETag` | `"<revision>"`, or `"<revision>@<size>"` for a scaled image. The revision is of the bytes actually read, not taken from the index. |
+| `ETag` | `"<revision>"`, or `"<revision>@<size>"` for a scaled image. The revision is the hash of the file's whole content as it is now, not taken from the index (see below). |
+| `Accept-Ranges` | `bytes`, on files (not on scaled images). |
+| `Content-Range` | On a 206: `bytes <first>-<last>/<size>`. On a 416: `bytes */<size>`. |
 | `X-VaultDB-Revision` | The original file's revision, for use as `expected_revision` or `rev`. |
 | `X-VaultDB-Scaled` | Only with `size`: `true` when the image was scaled, `false` when the original was returned. |
 | `Cache-Control` | `private, no-cache` (revalidate with the ETag). With `rev`: `private, max-age=31536000, immutable`, since that response never changes. |
@@ -185,6 +191,82 @@ curl -s -H "Authorization: Bearer $TOKEN" -o photo.jpg \
 Send `If-None-Match` with an ETag you hold to get `304 Not Modified` when the
 file hasn't changed.
 
+The revision is computed by reading the whole file once per version. VaultDB
+then remembers it by the file's inode, size, and modification and change
+times, so later requests, and every seek of a video, start at once. A file
+changed in the last 2 seconds isn't remembered yet, because file times are
+too coarse to tell two quick writes apart; it is hashed again on each
+request.
+
+### Range requests
+
+Send `Range: bytes=<first>-<last>` to get part of a file. Video and audio
+players and download managers do this to seek and to resume.
+
+| Request | Response |
+|---|---|
+| `Range: bytes=0-1023` | 206 with the first 1,024 bytes. |
+| `Range: bytes=1000000-` | 206 from that byte to the end. |
+| `Range: bytes=-500` | 206 with the last 500 bytes. |
+| A range that starts past the end | 416, with `Content-Range: bytes */<size>`. |
+| Several ranges, or a malformed one | 200 with the whole file (HTTP allows ignoring them). |
+| `If-Range: "<revision>"` that isn't the current ETag | 200 with the whole file, so pieces of two versions never mix. |
+
+- To download in pieces, send the ETag from the first response as
+  `If-Range` with every later piece, or pin it with `?rev=`, which gives 409
+  if the file has changed.
+- Programs that replace files (VaultDB, Obsidian and most editors) leave a
+  transfer that has started on the old version, which arrives whole. A
+  program that writes into the file in place while it is sent makes the
+  response stop one byte short. Clients treat that as a failed transfer, so
+  a mix of two versions is never accepted as complete.
+- Ranges and `size` don't combine: a scaled image always comes whole.
+
+**Video in a web page.** `<video src>` can't send the token, just as
+`<img src>` can't. Players that can send a header, such as mpv
+(`--http-header-fields`), VLC and ffmpeg (`-headers`), play and seek vault
+videos directly. Signed URLs for browsers are not offered yet.
+
+### Uploading with PUT
+
+`PUT /files/<path>` writes a file from the raw request body. It is meant for
+images, PDFs, audio and video, and for anything over the 16 MB that
+`attach_file` takes. The body is streamed to `.vaultdb/uploads/` and hashed
+as it arrives, so nothing appears in the vault until the whole file is
+there. It is then committed in one step, like `attach_file` and
+`replace_file`.
+
+The request must say what it expects to find, with a standard HTTP header:
+
+| Header | Effect |
+|---|---|
+| `If-None-Match: *` | Create the file. Nothing may exist at the path yet. Folders are created. 201 on success. |
+| `If-Match: "<revision>"` | Replace the file, which must be at this revision (the ETag from `GET`). The old version is kept in `.trash/`. 200 on success. |
+| Neither | 428 Precondition Required: nothing is ever overwritten blindly. |
+
+```sh
+TOKEN=$(cat ~/Notes/.vaultdb/server.token)
+curl -s -H "Authorization: Bearer $TOKEN" -H "If-None-Match: *" \
+     -T talk.mp4 "http://127.0.0.1:8765/files/Attachments/talk.mp4"
+```
+
+- **Results** are the same JSON as `attach_file` (201) and `replace_file`
+  (200). `ETag` and `X-VaultDB-Revision` carry the new revision.
+- **When the precondition fails**, because the file exists or is at another
+  revision, the answer is 412 Precondition Failed, with
+  `{"error": {"kind": "conflict", …}}`. Nothing changes.
+- **The same checks as attachments** apply: the content must match the
+  extension, `.md` is refused (notes are made with `create_note`), and the
+  file must not be empty. A weak `W/"…"` ETag, `If-Match: *` or several tags
+  are refused with 400, because they don't name one version.
+- **Size:** at most 4 GB. A larger `Content-Length` gives 413 before
+  anything is read.
+- **Cost** (release build, 1 GB file): an upload took 2.0 s. Replacing it
+  took 4.9 s, because the old version is copied to `.trash/` and both are
+  hashed. The server's memory stayed at about 20 MB throughout.
+- An upload is all or nothing. A broken connection leaves nothing behind, and
+  the next try starts from the beginning. Resumable uploads in pieces are
+  not offered yet.
 ### Scaled images
 
 - **Output format:** an image with an alpha channel becomes PNG, anything
@@ -572,7 +654,8 @@ not changed. `linked_from` lists the notes whose links now point nowhere.
 
 File bytes travel as base64 in `content_base64`. The standard and URL-safe
 alphabets are both accepted, padding is optional, and whitespace and a
-`data:…;base64,` prefix are ignored. A file can be at most 16 MB.
+`data:…;base64,` prefix are ignored. A file can be at most 16 MB. For larger
+files, or to avoid base64, use [`PUT /files/<path>`](#uploading-with-put).
 
 The content must match the extension: PNG bytes named `.pdf` are refused,
 and the message says what the content really is. Formats that can't be told
@@ -682,9 +765,13 @@ def close_project(path, attempts=3):
   quote values yourself.
 - **One writer at a time.** Writes are serialized, and a write can wait up to
   10 s for the vault lock before returning 503.
-- **Whole files in memory.** `GET /files` reads and hashes the whole file
-  before sending it. There are no range requests, so very large files
-  (video, archives) are slow to start.
+- **Large files are hashed.** The first request for a version of a file
+  reads all of it to compute its revision (about 0.4 s per GB); later ones
+  start at once. An upload is hashed as it arrives and again when it is
+  committed.
+- **No resumable uploads, and no signed URLs.** A `PUT` that breaks off
+  starts again from the beginning, and a browser's `<img>` or `<video>`
+  can't fetch vault files, because it can't send the token.
 - **Linux.** Atomic verified writes use `RENAME_EXCHANGE`, and moves that
   rewrite links need `renameat2`. See [README.md, Limitations](../README.md#limitations).
 - **Unstable.** The API is at 0.1.0, and operations and fields may still

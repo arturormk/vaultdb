@@ -275,7 +275,7 @@ impl Vault {
                 ops.push(TxnOp::Write {
                     path: src.clone(),
                     expected: rev,
-                    bytes: r.content.into_bytes(),
+                    content: r.content.into_bytes().into(),
                 });
                 if src == from {
                     from_rev = Some(new_rev.clone());
