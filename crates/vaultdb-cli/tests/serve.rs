@@ -546,6 +546,18 @@ fn http_api_mcp_and_watcher() {
         (s, serde_json::from_str(&b).unwrap_or(Value::String(b)))
     };
 
+    // GET /api names the version, so clients can check what they talk to.
+    let (s, b) = http(port, "GET", "/api", &host, &[auth], "");
+    let listing: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(listing["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert!(
+        listing["operations"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("query"))
+    );
+
     let (s, q) = api(
         "query",
         json!({"sql": "SELECT basename FROM documents WHERE type = 'project' ORDER BY 1"}),

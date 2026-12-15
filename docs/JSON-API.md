@@ -79,7 +79,7 @@ user. Remote access is deliberately not offered.
 
 | Request | Purpose |
 |---|---|
-| `GET /api` | Lists the operations: `{"operations": [...], "call": "..."}` |
+| `GET /api` | The server's version and its operations: `{"version": "1.0.0", "operations": [...], "call": "..."}` |
 | `POST /api/<operation>` | Runs an operation. The body is a JSON object of arguments. |
 | `GET /files/<path>` | A file's bytes (or a range of them), or a scaled image. See [Files and images](#files-and-images). |
 | `PUT /files/<path>` | Upload a file's raw bytes, up to 4 GB. See [Uploading with PUT](#uploading-with-put). |
@@ -1059,5 +1059,27 @@ large files over a connection that may break, use a tus client instead
   links early, and that revokes all of them.
 - **Linux.** Atomic verified writes use `RENAME_EXCHANGE`, and moves that
   rewrite links need `renameat2`. See [README.md, Limitations](../README.md#limitations).
-- **Unstable.** The API is at 0.1.0, and operations and fields may still
-  change. The operations listed by `GET /api` are the source of truth.
+- **Versioned.** See [Compatibility](#compatibility).
+
+## Compatibility
+
+The API is at 1.0. `GET /api` reports the server's version; a client can
+check it at startup and refuse a major version it does not know.
+
+Within one major version, changes are additions only:
+
+- new operations, new optional arguments, new fields in results, new
+  values in fields documented as open (such as warning texts);
+- new HTTP headers, and new routes.
+
+So a client should ignore result fields it does not know. Removing or
+renaming an operation, argument, field or relation, changing what a field
+means or its type, or making an optional argument required needs a new
+major version. The same rules cover the MCP tools (the same operations) and
+the relations and columns queries can name (`documents`, `properties`, ...).
+
+Not covered: error message texts (match on `error.kind` and the HTTP
+status, never on `message`), the order of rows a query gives without
+`ORDER BY`, the scores and order of search results, and everything in
+`.vaultdb/`, which is derived data (C1) whose layout may change in any
+release.

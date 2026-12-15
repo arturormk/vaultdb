@@ -199,9 +199,11 @@ pub(crate) async fn sign_url(
 }
 
 async fn api_list() -> axum::Json<serde_json::Value> {
-    axum::Json(
-        serde_json::json!({ "operations": ops::OPERATIONS, "call": "POST /api/<operation> with a JSON object of arguments" }),
-    )
+    axum::Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "operations": ops::OPERATIONS,
+        "call": "POST /api/<operation> with a JSON object of arguments",
+    }))
 }
 
 async fn api_call(

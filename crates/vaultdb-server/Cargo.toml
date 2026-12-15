@@ -1,6 +1,6 @@
 [package]
 name = "vaultdb-server"
-version = "0.1.0"
+version = "1.0.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-std", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
-vaultdb-core = { version = "0.1.0", path = "../vaultdb-core" }
-vaultdb-engine = { version = "0.1.0", path = "../vaultdb-engine" }
-vaultdb-index = { version = "0.1.0", path = "../vaultdb-index" }
-vaultdb-write = { version = "0.1.0", path = "../vaultdb-write" }
+vaultdb-core = { version = "1.0.0", path = "../vaultdb-core" }
+vaultdb-engine = { version = "1.0.0", path = "../vaultdb-engine" }
+vaultdb-index = { version = "1.0.0", path = "../vaultdb-index" }
+vaultdb-write = { version = "1.0.0", path = "../vaultdb-write" }
