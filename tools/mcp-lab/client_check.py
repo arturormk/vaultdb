@@ -1,7 +1,7 @@
 """Conformance check of mcp-lab with the official Python MCP SDK (an independent
 client implementation). Runs the same scenario over stdio and streamable HTTP.
 
-    uv run --no-project --with mcp python -I tools/mcp-lab/client_check.py \
+    uv run --no-project --with 'mcp>=2.3,<3' python -I tools/mcp-lab/client_check.py \
         target/release/mcp-lab <vault-copy> [http-url]
 
 The vault is modified (one property write): pass a copy.

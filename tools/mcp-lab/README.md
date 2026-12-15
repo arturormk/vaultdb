@@ -45,7 +45,7 @@ claude -p "List the inventory items" --mcp-config /tmp/vaultdb.json --strict-mcp
 # HTTP: {"mcpServers":{"vaultdb":{"type":"http","url":"http://127.0.0.1:8765/mcp"}}}
 
 # Official Python SDK (independent client), both transports:
-uv run --no-project --with mcp python -I tools/mcp-lab/client_check.py $B <vault-copy> http://127.0.0.1:8765/mcp
+uv run --no-project --with 'mcp>=2.3,<3' python -I tools/mcp-lab/client_check.py $B <vault-copy> http://127.0.0.1:8765/mcp
 ```
 
 `cargo test -p mcp-lab` runs both transports with raw JSON-RPC (no client library).

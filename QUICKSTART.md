@@ -326,8 +326,16 @@ This script uses the official MCP Python SDK. It works over both transports:
 over stdio it starts VaultDB itself, and over HTTP it connects to the
 running server.
 
+The SDK renames things between major versions, so the script states the
+version it needs in its first lines. `uv run` reads them and installs a
+matching SDK.
+
 ```python
-# mcp_demo.py: python mcp_demo.py ~/demo-vault [http]
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mcp>=2.3,<3"]
+# ///
+# mcp_demo.py: uv run mcp_demo.py ~/demo-vault [http]
 import asyncio, json, pathlib, sys
 
 import httpx2
@@ -366,12 +374,14 @@ asyncio.run(main())
 ```
 
 ```sh
-uv run --no-project --with mcp python mcp_demo.py ~/demo-vault        # stdio
-uv run --no-project --with mcp python mcp_demo.py ~/demo-vault http   # HTTP, server running
+uv run mcp_demo.py ~/demo-vault        # stdio
+uv run mcp_demo.py ~/demo-vault http   # HTTP, server running
 ```
 
-The script was written against `mcp` 2.3. Older versions of the SDK name a
-few things differently, for example `streamablehttp_client` and
+Without uv, install the same version: `pip install 'mcp>=2.3,<3'`. If you see
+`ImportError: cannot import name 'streamable_http_client'` or
+`'CallToolResult' object has no attribute 'structured_content'`, your SDK is
+older than 2.3. Those versions name them `streamablehttp_client` and
 `structuredContent`.
 
 ## Next steps
