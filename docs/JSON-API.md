@@ -372,11 +372,18 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "If-None-Match: *" \
   extension, `.md` is refused (notes are made with `create_note`), and the
   file must not be empty. A weak `W/"…"` ETag, `If-Match: *` or several tags
   are refused with 400, because they don't name one version.
-- **Size:** at most 4 GB. A larger `Content-Length` gives 413 before
+- **Size:** at most 4 GB (4 GiB, 4,294,967,296 bytes). This is a fixed
+  limit, not a setting. A larger `Content-Length` gives 413 before
   anything is read.
 - **Cost** (release build, 1 GB file): an upload took 2.0 s. Replacing it
   took 4.9 s, because the old version is copied to `.trash/` and both are
   hashed. The server's memory stayed at about 20 MB throughout.
+- **Other writes wait little.** The upload is made durable and hashed
+  before VaultDB takes the vault write lock, which it holds only to move
+  the file into place. While a new 4 GB file was committed, other writes
+  waited at most 0.14 s. Replacing a file still reads the old version
+  under the lock (to check its revision and keep a copy), so other writes
+  wait for a time that grows with the old file's size.
 - An upload is all or nothing. A broken connection leaves nothing behind, and
   the next try starts from the beginning. For large files over unreliable
   connections, use [resumable uploads](#resumable-uploads-tus).
@@ -802,7 +809,7 @@ The four note writes return the same **write result**:
 |---|---|---|
 | **`path`** | string | |
 | **`expected_revision`** | string | From `read_note`. |
-| `set` | object | Properties to set, created if missing. |
+| `set` | object | Properties to set, created if missing (new ones are added in the order given). |
 | `remove` | string[] | Properties to remove. |
 
 At least one of `set` and `remove` is needed. JSON values are written as
@@ -865,7 +872,7 @@ edit still succeeded.
 | Argument | Type | |
 |---|---|---|
 | **`path`** | string | Ends in `.md`. Missing folders are created. |
-| `properties` | object | Frontmatter, typed as in `update_properties`. |
+| `properties` | object | Frontmatter, typed as in `update_properties`, written in the order given. |
 | `body` | string | Markdown body. |
 
 Returns a write result with `previous_revision: null`. If anything already

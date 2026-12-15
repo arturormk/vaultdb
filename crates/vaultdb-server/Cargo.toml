@@ -21,7 +21,7 @@ percent-encoding = "2"
 rmcp = { version = "3.13.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "io-std", "signal", "fs", "io-util"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 vaultdb-core = { version = "1.0.0", path = "../vaultdb-core" }

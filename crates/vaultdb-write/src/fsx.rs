@@ -159,35 +159,115 @@ pub fn write_new(path: &Path, bytes: &[u8], like: Option<&Path>) -> io::Result<(
     f.sync_all()
 }
 
-/// Move the file `from` to `to` (which must not exist), fsynced, with the
-/// permissions of `like` when given, and check that it is at `revision`.
-/// Across filesystems it is copied, then removed. `from` is gone afterwards.
-pub fn place_new(from: &Path, to: &Path, like: Option<&Path>, revision: &str) -> io::Result<()> {
-    match rename_noreplace(from, to) {
-        Ok(()) => {}
+/// Which file a path holds and whether it was written to: device, inode,
+/// length and modification time. A rename keeps all four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileId {
+    fn of(m: &std::fs::Metadata) -> FileId {
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        FileId {
+            dev,
+            ino,
+            len: m.len(),
+            modified: m.modified().ok(),
+        }
+    }
+}
+
+/// A file made durable and hashed by [`seal`], ready to be moved into the
+/// vault by [`place_sealed`] without reading it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sealed {
+    pub file: PathBuf,
+    pub revision: String,
+    id: FileId,
+}
+
+impl Sealed {
+    pub fn size(&self) -> u64 {
+        self.id.len
+    }
+}
+
+/// Make `file` durable (fsync) and hash it, remembering which file it is and
+/// its length and modification time. This is the slow part of committing a
+/// large upload (a full read); do it before taking the vault write lock, so
+/// that under the lock [`place_sealed`] only checks the file is unchanged and
+/// renames it. A file written to while it is hashed is refused.
+pub fn seal(file: &Path) -> io::Result<Sealed> {
+    let f = File::open(file)?;
+    f.sync_all()?;
+    let before = FileId::of(&f.metadata()?);
+    let revision = file_rev(file)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the staged file is gone"))?;
+    let after = FileId::of(&std::fs::metadata(file)?);
+    if before != after {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the staged file changed while it was hashed",
+        ));
+    }
+    Ok(Sealed {
+        file: file.to_path_buf(),
+        revision,
+        id: before,
+    })
+}
+
+/// Move the file `s.file` to `to` (which must not exist), with the
+/// permissions of `like` when given, and check that it is still the file
+/// [`seal`] hashed: same inode, length and modification time, so it is not
+/// read again. Across filesystems it is copied, fsynced and hashed instead.
+/// `s.file` is gone afterwards.
+pub fn place_sealed(s: &Sealed, to: &Path, like: Option<&Path>) -> io::Result<()> {
+    let changed = |found: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the staged content changed after it was checked: expected {}, found {found}",
+                s.revision
+            ),
+        )
+    };
+    let copied = match rename_noreplace(&s.file, to) {
+        Ok(()) => false,
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            let mut src = File::open(from)?;
+            let mut src = File::open(&s.file)?;
             let mut dst = OpenOptions::new().write(true).create_new(true).open(to)?;
             io::copy(&mut src, &mut dst)?;
-            std::fs::remove_file(from)?;
+            std::fs::remove_file(&s.file)?;
+            true
         }
         Err(e) => return Err(e),
-    }
+    };
     let f = File::open(to)?;
+    if !copied && FileId::of(&f.metadata()?) != s.id {
+        return Err(changed("a file written to since".into()));
+    }
     if let Some(m) = like.and_then(|l| std::fs::metadata(l).ok()) {
         f.set_permissions(m.permissions())?;
     }
+    // After `seal` only metadata can be unsynced here: this is cheap.
     f.sync_all()?;
-    let found = file_rev(to)?;
-    if found.as_deref() != Some(revision) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "the staged content changed: expected {revision}, found {}",
-                found.unwrap_or_else(|| "nothing".into())
-            ),
-        ));
+    if copied {
+        let found = file_rev(to)?;
+        if found.as_deref() != Some(s.revision.as_str()) {
+            return Err(changed(found.unwrap_or_else(|| "nothing".into())));
+        }
     }
     Ok(())
 }

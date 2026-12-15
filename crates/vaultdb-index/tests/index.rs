@@ -1347,3 +1347,49 @@ fn change_log_cursors_reset_when_they_cannot_continue() {
             .is_empty()
     );
 }
+
+/// A revision the writer already knows is used instead of reading the file,
+/// but only while the file keeps the size and mtime it had when told; a
+/// sync forgets what it was told either way.
+#[test]
+fn known_revisions_spare_reading_large_files() {
+    let rev_of = |ix: &Index, p: &str| {
+        q(
+            ix,
+            &format!("SELECT revision FROM files WHERE path = '{p}'"),
+        )[0][0]
+            .clone()
+    };
+    let v = Vault::new("links-vault", "known-rev");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+
+    // Told a revision that is not the content's: the index takes it, which
+    // shows the file was not read (the engine only says what it checked).
+    v.write("assets/a.bin", "a");
+    ix.know_revision("assets/a.bin", "blake3:told").unwrap();
+    ix.sync(false).unwrap();
+    assert_eq!(rev_of(&ix, "assets/a.bin"), json!("blake3:told"));
+
+    // Changed after it was told: hashed as usual.
+    v.write("assets/b.bin", "b");
+    ix.know_revision("assets/b.bin", "blake3:told").unwrap();
+    v.write("assets/b.bin", "b, longer");
+    ix.sync(false).unwrap();
+    assert_eq!(
+        rev_of(&ix, "assets/b.bin"),
+        json!(format!("blake3:{}", blake3_hex(b"b, longer")))
+    );
+
+    // Told, but the sync that used nothing still forgets it.
+    v.write("assets/c.bin", "c");
+    ix.know_revision("assets/c.bin", "blake3:told").unwrap();
+    std::fs::remove_file(v.0.join("assets/c.bin")).unwrap();
+    ix.sync(false).unwrap();
+    v.write("assets/c.bin", "c");
+    ix.sync(false).unwrap();
+    assert_eq!(
+        rev_of(&ix, "assets/c.bin"),
+        json!(format!("blake3:{}", blake3_hex(b"c")))
+    );
+}

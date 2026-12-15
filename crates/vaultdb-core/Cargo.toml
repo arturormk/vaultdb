@@ -9,6 +9,6 @@ description = "VaultDB core: vault scanning, revisions, and parsing notes (front
 [dependencies]
 blake3 = "1"
 pulldown-cmark = { version = "0.13.6", default-features = false }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
 vaultdb-frontmatter = { version = "1.0.0", path = "../vaultdb-frontmatter" }

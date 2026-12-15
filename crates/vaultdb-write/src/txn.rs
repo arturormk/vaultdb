@@ -46,19 +46,21 @@ use crate::fsx;
 pub enum Content {
     /// The bytes, in memory.
     Bytes(Vec<u8>),
-    /// A file the caller wrote, at `revision`, on the vault's filesystem (an
-    /// upload staged in VaultDB's operational folder): large content that
-    /// never passes through memory. The transaction moves it into place
-    /// (copying it only across filesystems) and checks its revision; it is
-    /// gone afterwards, whether the transaction commits or not.
-    Staged { file: PathBuf, revision: String },
+    /// A file the caller wrote on the vault's filesystem (an upload staged
+    /// in VaultDB's operational folder) and sealed with [`fsx::seal`]
+    /// (fsynced and hashed, before taking the lock): large content that
+    /// never passes through memory and is not read again under the lock.
+    /// The transaction moves it into place (copying it only across
+    /// filesystems) after checking it is unchanged; it is gone afterwards,
+    /// whether the transaction commits or not.
+    Staged(fsx::Sealed),
 }
 
 impl Content {
     pub fn revision(&self) -> String {
         match self {
             Content::Bytes(b) => revision(b),
-            Content::Staged { revision, .. } => revision.clone(),
+            Content::Staged(s) => s.revision.clone(),
         }
     }
 
@@ -67,7 +69,7 @@ impl Content {
     fn put(&self, tmp: &Path, like: Option<&Path>) -> io::Result<()> {
         match self {
             Content::Bytes(b) => fsx::write_new(tmp, b, like),
-            Content::Staged { file, revision } => fsx::place_new(file, tmp, like, revision),
+            Content::Staged(s) => fsx::place_sealed(s, tmp, like),
         }
     }
 }
@@ -1216,21 +1218,17 @@ mod tests {
             std::fs::create_dir_all(&up).unwrap();
             std::fs::write(up.join("a.old"), "x old").unwrap();
             std::fs::write(up.join("a.part"), "x new").unwrap();
+            let sealed = |f: &str| fsx::seal(&up.join(f)).unwrap();
+            assert_eq!(sealed("a.old").revision, r("x old"));
             vec![
                 Op::Create {
                     path: ".trash/img/x.bin".into(),
-                    content: Content::Staged {
-                        file: up.join("a.old"),
-                        revision: r("x old"),
-                    },
+                    content: Content::Staged(sealed("a.old")),
                 },
                 Op::Write {
                     path: "img/x.bin".into(),
                     expected: r("x old"),
-                    content: Content::Staged {
-                        file: up.join("a.part"),
-                        revision: r("x new"),
-                    },
+                    content: Content::Staged(sealed("a.part")),
                 },
             ]
         };
@@ -1278,33 +1276,44 @@ mod tests {
         }
     }
 
-    /// Staged content that is not what its revision says is refused, and
-    /// nothing changes.
+    /// Staged content written to after it was sealed is refused, and
+    /// nothing changes: the length or the modification time differs.
     #[test]
     fn staged_content_is_checked() {
-        let (v, ops) = vault("staged-check");
-        put(&v, &[("x.bin", "x old")]);
-        std::fs::create_dir_all(ops.join("uploads")).unwrap();
-        let staged = ops.join("uploads/b.part");
-        std::fs::write(&staged, "not what was hashed").unwrap();
-        let e = commit(
-            &v,
-            &ops,
-            &lock(&ops),
-            &[Op::Write {
-                path: "x.bin".into(),
-                expected: revision(b"x old"),
-                content: Content::Staged {
-                    file: staged,
-                    revision: revision(b"x new"),
-                },
-            }],
-        )
-        .unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
-        assert_eq!(files(&v), vec![("x.bin".into(), "x old".into())]);
-        assert_eq!(journals(&ops), 0);
-        std::fs::remove_dir_all(&v).unwrap();
+        for (n, change) in ["x newer, and longer", "x neW"].into_iter().enumerate() {
+            let (v, ops) = vault(&format!("staged-check-{n}"));
+            put(&v, &[("x.bin", "x old")]);
+            std::fs::create_dir_all(ops.join("uploads")).unwrap();
+            let staged = ops.join("uploads/b.part");
+            std::fs::write(&staged, "x new").unwrap();
+            let sealed = fsx::seal(&staged).unwrap();
+            assert_eq!(sealed.revision, revision(b"x new"));
+            assert_eq!(sealed.size(), 5);
+            // Same length: only the modification time tells; make sure it moves.
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&staged)
+                .unwrap();
+            std::io::Write::write_all(&mut &f, change.as_bytes()).unwrap();
+            f.set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+                .unwrap();
+            drop(f);
+            let e = commit(
+                &v,
+                &ops,
+                &lock(&ops),
+                &[Op::Write {
+                    path: "x.bin".into(),
+                    expected: revision(b"x old"),
+                    content: Content::Staged(sealed),
+                }],
+            )
+            .unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+            assert_eq!(files(&v), vec![("x.bin".into(), "x old".into())]);
+            assert_eq!(journals(&ops), 0);
+            std::fs::remove_dir_all(&v).unwrap();
+        }
     }
 
     fn put(v: &Path, files: &[(&str, &str)]) {

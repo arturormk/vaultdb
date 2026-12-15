@@ -343,6 +343,17 @@ fn mcp_over_stdio() {
         err && msg.as_str().unwrap().contains("already exists"),
         "{msg}"
     );
+    // Properties are written in the order given, not sorted (V3, C9).
+    let (err, ordered) = s.call(
+        "create_note",
+        json!({"path": "Inbox/Ordered.md",
+               "properties": {"type": "idea", "status": "new", "area": "home"}}),
+    );
+    assert!(!err, "{ordered}");
+    assert_eq!(
+        std::fs::read_to_string(vault.join("Inbox/Ordered.md")).unwrap(),
+        "---\ntype: idea\nstatus: new\narea: home\n---\n"
+    );
     let (err, w2) = s.call("replace_note", json!({"path": "Inbox/New.md", "expected_revision": w["revision"], "content": "# Replaced\n"}));
     assert!(!err, "{w2}");
     assert_eq!(w2["previous_revision"], w["revision"]);
@@ -1749,6 +1760,11 @@ fn params_and_batches() {
     assert_eq!(b["files"][0]["revision"], rev("Projects/Alpha.md"));
     assert_eq!(b["files"][1]["previous_revision"], Value::Null);
     assert_eq!(b["files"][2]["trash_path"], ".trash/Projects/Beta.md");
+    assert!(
+        std::fs::read_to_string(vault.join("Projects/Delta.md"))
+            .unwrap()
+            .starts_with("---\ntype: project\nstatus: active\n---\n")
+    );
     let (_, r) = api(
         "query",
         json!({"sql": "SELECT path, status FROM documents WHERE folder = ? ORDER BY path",

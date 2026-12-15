@@ -143,6 +143,11 @@ pub struct Index {
     rebuild: Option<Rebuild>,
     /// Syncs completed by this `Index` (to wake whoever waits for changes).
     syncs: u64,
+    /// Revisions known without reading the file (a large upload hashed
+    /// before it was committed), by path: size, mtime and revision. The next
+    /// sync uses one only if the file still has that size and mtime, and
+    /// forgets them all.
+    known: HashMap<String, (u64, i64, String)>,
 }
 
 /// An index being rebuilt beside the live one. Other processes (a server, a
@@ -347,6 +352,7 @@ impl Index {
                 rebuilt,
                 rebuild,
                 syncs: 0,
+                known: HashMap::new(),
             };
             if current {
                 return Ok(index(conn, false, None));
@@ -440,10 +446,27 @@ impl Index {
         Ok(())
     }
 
+    /// Tell the next sync that the file at `rel` (vault-relative), as it is
+    /// now, is at `revision`, so it need not read it: for files too large to
+    /// hash on every write, whose revision the writer already checked. It
+    /// applies only while the file keeps its current size and mtime.
+    pub fn know_revision(&mut self, rel: &str, revision: &str) -> std::io::Result<()> {
+        let md = std::fs::metadata(self.root.join(rel))?;
+        let mtime_ns = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as i64);
+        self.known
+            .insert(rel.to_string(), (md.len(), mtime_ns, revision.to_string()));
+        Ok(())
+    }
+
     /// Bring the index up to date with the vault. With `full`, every file is
     /// hashed even when its size and mtime are unchanged.
     pub fn sync(&mut self, full: bool) -> Result<SyncReport> {
         let t0 = Instant::now();
+        let mut known_revs = std::mem::take(&mut self.known);
         let scan = vaultdb_core::scan(&self.root, &self.opts.scan)?;
         let own = self.own_files();
         let files: Vec<FileEntry> = scan
@@ -503,6 +526,11 @@ impl Index {
                         continue;
                     }
                 }
+            } else if let Some((_, _, r)) = known_revs
+                .remove(&f.path)
+                .filter(|(size, mtime, _)| *size == f.size && *mtime == f.mtime_ns)
+            {
+                (r, None)
             } else {
                 match vaultdb_core::file_revision(&abs) {
                     Ok(r) => (r, None),

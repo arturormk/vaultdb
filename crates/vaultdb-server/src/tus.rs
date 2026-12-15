@@ -500,10 +500,10 @@ async fn receive(
     // Complete: hash it, check it, commit it. Whatever happens, the bytes
     // are consumed: a failed commit removes the upload.
     let part = f.part.clone();
-    let revision = off_thread(move || {
-        vaultdb_write::fsx::file_rev(&part)
-            .map_err(|e| internal(format!("reading the upload: {e}")))?
-            .ok_or_else(|| internal("the upload's bytes are gone".into()))
+    // Sealing (fsync and hash) here, off the engine's thread, means the
+    // commit holds the vault write lock only to rename the file.
+    let staged = off_thread(move || {
+        Staged::seal(&part).map_err(|e| internal(format!("reading the upload: {e}")))
     })
     .await;
     let fail = |r: Response| -> Result<Progress, Response> {
@@ -511,12 +511,13 @@ async fn receive(
         let _ = std::fs::remove_file(&f.info);
         Err(r)
     };
-    let revision = match revision {
-        Ok(r) => r,
+    let staged = match staged {
+        Ok(s) => s,
         Err(e) => return fail(failure(e)),
     };
+    let revision = staged.revision();
     if let Some(want) = &info.content_revision
-        && *want != revision
+        && want != revision
     {
         return fail(failure(Failure {
             kind: crate::ops::Kind::BadRequest,
@@ -526,11 +527,6 @@ async fn receive(
             ),
         }));
     }
-    let staged = Staged {
-        file: f.part.clone(),
-        revision,
-        size: info.length,
-    };
     match commit_staged(
         api,
         info.path.clone(),

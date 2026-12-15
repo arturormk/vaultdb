@@ -19,15 +19,33 @@ pub const MAX_UPLOAD: u64 = 4 << 30;
 /// Uploads not finished after this long are deleted.
 const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
-/// A file the caller wrote into [`Vault::uploads_dir`], hashed as it was
-/// written, ready to commit with [`Vault::attach_staged`] or
-/// [`Vault::replace_staged`]. Committing consumes it; otherwise the caller
+/// A file the caller wrote into [`Vault::uploads_dir`], made durable and
+/// hashed by [`Staged::seal`], ready to commit with [`Vault::attach_staged`]
+/// or [`Vault::replace_staged`]. Committing consumes it; otherwise the caller
 /// deletes it.
 #[derive(Debug, Clone)]
-pub struct Staged {
-    pub file: std::path::PathBuf,
-    pub revision: String,
-    pub size: u64,
+pub struct Staged(vaultdb_write::fsx::Sealed);
+
+impl Staged {
+    /// Fsync and hash `file`. It reads the whole file, so call it before
+    /// handing the upload to the vault (off the thread that serves the
+    /// vault): the commit then holds the vault write lock only to check the
+    /// file is unchanged and rename it, whatever its size.
+    pub fn seal(file: &std::path::Path) -> std::io::Result<Staged> {
+        vaultdb_write::fsx::seal(file).map(Staged)
+    }
+
+    pub fn file(&self) -> &std::path::Path {
+        &self.0.file
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.0.revision
+    }
+
+    pub fn size(&self) -> u64 {
+        self.0.size()
+    }
 }
 
 /// The first bytes of a file: enough for every type check.
@@ -402,17 +420,17 @@ impl Vault {
     }
 
     fn check_staged(&self, rel: &str, staged: &Staged) -> Result<Option<String>> {
-        if staged.size == 0 {
+        if staged.size() == 0 {
             return Err(Error::Refused(format!("{rel:?}: the file is empty")));
         }
-        if staged.size > MAX_UPLOAD {
+        if staged.size() > MAX_UPLOAD {
             return Err(Error::Refused(format!(
                 "{rel:?}: {} bytes is over the limit of {} GB",
-                staged.size,
+                staged.size(),
                 MAX_UPLOAD >> 30
             )));
         }
-        let head = head(&staged.file).map_err(io_err(rel))?;
+        let head = head(staged.file()).map_err(io_err(rel))?;
         check_type(rel, &head).map_err(Error::Refused)
     }
 
@@ -427,18 +445,17 @@ impl Vault {
         }
         let ops = [TxnOp::Create {
             path: rel.to_string(),
-            content: Content::Staged {
-                file: staged.file.clone(),
-                revision: staged.revision.clone(),
-            },
+            content: Content::Staged(staged.0.clone()),
         }];
         self.commit(&lock, &ops)?;
+        // Known: the index need not read the file again (it may be GBs).
+        let _ = self.index.know_revision(rel, staged.revision());
         drop(lock);
         let index_warning = self.index.sync(false).err().map(|e| e.to_string());
         Ok(Attached {
             path: rel.to_string(),
-            revision: staged.revision.clone(),
-            size: staged.size,
+            revision: staged.revision().to_string(),
+            size: staged.size(),
             mime,
             embedded: None,
             index_warning,
@@ -469,57 +486,55 @@ impl Vault {
         if current != expected {
             return Err(conflict(current));
         }
-        if staged.revision == current {
+        if staged.revision() == current {
             return Err(Error::Refused(format!(
                 "{rel:?} already has exactly this content; nothing to replace"
             )));
         }
         // The old version goes to the trash as a copy made now (a reflink
-        // where the filesystem has them), checked against the revision.
-        let old = staged.file.with_extension("old");
+        // where the filesystem has them), sealed and checked against the
+        // revision. Replacing still reads the old version twice under the
+        // lock (its revision, its copy); the new one is not read again.
+        let old = staged.file().with_extension("old");
         let _ = std::fs::remove_file(&old);
         let copied = std::fs::copy(&full, &old)
-            .and_then(|_| vaultdb_write::fsx::file_rev(&old))
+            .and_then(|_| vaultdb_write::fsx::seal(&old))
             .map_err(io_err(rel));
-        match copied {
-            Ok(Some(r)) if r == current => {}
-            Ok(r) => {
+        let old_sealed = match copied {
+            Ok(s) if s.revision == current => s,
+            Ok(s) => {
                 let _ = std::fs::remove_file(&old);
-                return Err(conflict(r.unwrap_or_default()));
+                return Err(conflict(s.revision));
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&old);
                 return Err(e);
             }
-        }
+        };
         let kept = self.trash_path(rel, false)?;
         let ops = [
             TxnOp::Create {
                 path: kept.clone(),
-                content: Content::Staged {
-                    file: old.clone(),
-                    revision: current.clone(),
-                },
+                content: Content::Staged(old_sealed),
             },
             TxnOp::Write {
                 path: rel.to_string(),
                 expected: current.clone(),
-                content: Content::Staged {
-                    file: staged.file.clone(),
-                    revision: staged.revision.clone(),
-                },
+                content: Content::Staged(staged.0.clone()),
             },
         ];
         let done = self.commit(&lock, &ops);
         let _ = std::fs::remove_file(&old);
         done?;
+        let _ = self.index.know_revision(rel, staged.revision());
+        let _ = self.index.know_revision(&kept, &current);
         drop(lock);
         let index_warning = self.index.sync(false).err().map(|e| e.to_string());
         Ok(Replaced {
             path: rel.to_string(),
-            revision: staged.revision.clone(),
+            revision: staged.revision().to_string(),
             previous: current,
-            size: staged.size,
+            size: staged.size(),
             mime,
             previous_kept: kept,
             linked_from: self.linked_from(rel),

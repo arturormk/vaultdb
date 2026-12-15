@@ -505,7 +505,9 @@ pub(crate) async fn append_body(
     outcome.map(|()| size)
 }
 
-/// Write the request body to `file`, hashing it as it arrives.
+/// Write the request body to `file`, hashing it as it arrives, then seal it
+/// (fsync, and hash what is on disk) off the engine's thread, so that the
+/// commit holds the vault write lock only to rename it.
 async fn receive(file: &std::path::Path, body: Body) -> Result<Staged, Received> {
     let io = |e: std::io::Error| Received::Failed(internal(format!("staging the upload: {e}")));
     let mut out = tokio::fs::OpenOptions::new()
@@ -517,9 +519,20 @@ async fn receive(file: &std::path::Path, body: Body) -> Result<Staged, Received>
     let mut hash = blake3::Hasher::new();
     let size = append_body(&mut out, body, MAX_UPLOAD, Some(&mut hash)).await?;
     drop(out);
-    Ok(Staged {
-        file: file.to_path_buf(),
-        revision: format!("blake3:{}", hash.finalize().to_hex()),
-        size,
+    let arrived = format!("blake3:{}", hash.finalize().to_hex());
+    let path = file.to_path_buf();
+    let staged = crate::off_thread(move || {
+        Staged::seal(&path).map_err(|e| internal(format!("staging the upload: {e}")))
     })
+    .await
+    .map_err(Received::Failed)?;
+    if staged.revision() != arrived || staged.size() != size {
+        return Err(Received::Failed(internal(format!(
+            "the upload arrived as {arrived} ({size} bytes) but was stored as {} ({} bytes): \
+             nothing was written; upload it again",
+            staged.revision(),
+            staged.size()
+        ))));
+    }
+    Ok(staged)
 }
