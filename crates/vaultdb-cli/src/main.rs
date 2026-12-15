@@ -127,7 +127,8 @@ enum Cmd {
         /// Append the log to this file instead of stderr.
         #[arg(long)]
         log: Option<PathBuf>,
-        /// Replace the HTTP token (<vault>/.vaultdb/server.token) with a new one.
+        /// Replace the HTTP token (<vault>/.vaultdb/server.token) with a new one,
+        /// and the key of signed links (<vault>/.vaultdb/link.key), revoking every link.
         #[arg(long, conflicts_with = "stdio")]
         rotate_token: bool,
     },
@@ -386,8 +387,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
             let root = cli.vault.canonicalize()?;
             let (token, file) = vaultdb_server::auth::load_or_create(&root, *rotate_token)?;
-            rt.block_on(vaultdb_server::serve_http(handle, log, addr, token, &file))
-                .map_err(|e| e as Box<dyn std::error::Error>)?;
+            let link_key = vaultdb_server::auth::link_key(&root, *rotate_token)?;
+            rt.block_on(vaultdb_server::serve_http(
+                handle, log, addr, token, &file, link_key,
+            ))
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
         }
         return Ok(ExitCode::SUCCESS);
     }

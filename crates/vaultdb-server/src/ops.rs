@@ -1113,6 +1113,66 @@ pub const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "ima
 pub const DEFAULT_IMAGE_SIZE: u32 = 1024;
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct SignUrlArgs {
+    /// Vault-relative path of the file (any file: image, video, audio, PDF, note).
+    pub path: String,
+    /// For an image: serve it scaled so its longest side is at most this many
+    /// pixels (rounded up to 128, 256, 512, 1024 or 2048).
+    pub size: Option<i64>,
+    /// Serve only this revision; the link stops working when the file
+    /// changes, and browsers may cache it for good. Without it the link
+    /// follows the file.
+    pub revision: Option<String>,
+    /// Seconds the link works (default 3600, at most 86400).
+    pub expires_in: Option<i64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SignUrlOut {
+    /// The whole link, for a browser: `<img src>`, `<video src>`, a link.
+    pub url: String,
+    /// The same link without the server's address.
+    pub relative_url: String,
+    pub path: String,
+    /// When the link stops working (UTC).
+    pub expires: String,
+}
+
+/// Check what a link would allow, on the engine thread: an existing file
+/// the caller may read, a valid size and lifetime. Returns the grant.
+pub fn sign_url_check(v: &mut Vault, a: &SignUrlArgs) -> Res<crate::links::Grant> {
+    use crate::links::{DEFAULT_TTL, MAX_TTL, now};
+    v.file_ref(&a.path)?;
+    let size = match a.size {
+        None => None,
+        Some(s) if s >= 1 && s <= i64::from(u32::MAX) => Some(s as u32),
+        Some(s) => return Err(bad(format!("size must be 1 or more (pixels), got {s}"))),
+    };
+    let ttl = match a.expires_in {
+        None => DEFAULT_TTL,
+        Some(t) if t >= 1 && t as u64 <= MAX_TTL => t as u64,
+        Some(t) => {
+            return Err(bad(format!(
+                "expires_in must be 1 to {MAX_TTL} seconds (a day), got {t}"
+            )));
+        }
+    };
+    if let Some(r) = &a.revision
+        && !r.starts_with("blake3:")
+    {
+        return Err(bad(format!(
+            "revision must be a VaultDB revision, \"blake3:<hex>\", got {r:?}"
+        )));
+    }
+    Ok(crate::links::Grant {
+        path: a.path.clone(),
+        size,
+        rev: a.revision.clone(),
+        exp: now() + ttl,
+    })
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReadFileArgs {
     /// Vault-relative path of an image (PNG, JPEG, GIF or WebP).
     pub path: String,
@@ -1226,6 +1286,7 @@ pub const OPERATIONS: &[&str] = &[
     "read_note",
     "read_notes",
     "read_file",
+    "sign_url",
     "update_properties",
     "edit_body",
     "create_note",

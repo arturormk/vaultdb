@@ -132,9 +132,16 @@ fn mcp_over_stdio() {
             "replace_file",
             "replace_note",
             "search",
+            "sign_url",
             "update_properties",
             "vault_info"
         ]
+    );
+    // Links need the HTTP server: over stdio, sign_url says so.
+    let (err, msg) = s.call("sign_url", json!({"path": "Home.md"}));
+    assert!(
+        err && msg.as_str().unwrap().contains("HTTP server"),
+        "{msg}"
     );
     for t in tools["tools"].as_array().unwrap() {
         // read_file returns the image itself (MCP image content), not JSON.
@@ -1462,4 +1469,139 @@ fn resumable_uploads_with_tus() {
         .filter(|n| !n.ends_with(".json"))
         .collect();
     assert!(parts.is_empty(), "{parts:?}");
+}
+
+#[test]
+fn signed_links() {
+    let vault = vault_copy("links");
+    std::fs::write(vault.join("assets/my photo.jpg"), photo(1600, 1200)).unwrap();
+    let clip: Vec<u8> = (0..50_000u32).map(|i| (i % 233) as u8).collect();
+    std::fs::write(vault.join("assets/clip.bin"), &clip).unwrap();
+    let (server, port, bearer) = start_http(&vault);
+    let auth = ("Authorization", bearer.as_str());
+    let json_ct = ("Content-Type", "application/json");
+    let sign = |args: Value| {
+        let body = args.to_string();
+        let (s, _, b) = http_req(
+            port,
+            "POST",
+            "/api/sign_url",
+            &[auth, json_ct],
+            Some(body.as_bytes()),
+        );
+        (s, serde_json::from_slice::<Value>(&b).unwrap_or_default())
+    };
+    let open = |url: &str, headers: &[(&str, &str)]| http_req(port, "GET", url, headers, None);
+
+    // A scaled image, through a link: no token needed.
+    let (s, out) = sign(json!({"path": "assets/my photo.jpg", "size": 300}));
+    assert_eq!(s, 200, "{out}");
+    let rel = out["relative_url"].as_str().unwrap().to_string();
+    assert!(
+        rel.starts_with("/files/assets/my%20photo.jpg?size=300&exp="),
+        "{rel}"
+    );
+    assert_eq!(out["url"], format!("http://127.0.0.1:{port}{rel}"));
+    assert!(out["expires"].as_str().unwrap().ends_with('Z'));
+    let (s, h, body) = open(&rel, &[]);
+    assert_eq!(s, 200);
+    assert_eq!(header(&h, "x-vaultdb-scaled"), Some("true"));
+    assert_eq!(header(&h, "referrer-policy"), Some("no-referrer"));
+    assert_eq!(image::load_from_memory(&body).unwrap().width(), 512);
+    assert_eq!(http_req(port, "HEAD", &rel, &[], None).0, 200);
+
+    // Ranges work through a link (video players seek with them).
+    let (_, out) = sign(json!({"path": "assets/clip.bin"}));
+    let clip_url = out["relative_url"].as_str().unwrap().to_string();
+    let (s, _, body) = open(&clip_url, &[("Range", "bytes=100-199")]);
+    assert_eq!((s, body.as_slice()), (206, &clip[100..200]));
+
+    // Any change to the link, or using it for anything else, is refused.
+    let tampered = [
+        rel.replace("size=300", "size=2048"),
+        rel.replace("size=300&", ""),
+        rel.replace("my%20photo.jpg", "clip.bin"),
+        format!("{rel}&x=1"),
+        // The last character of the signature, changed.
+        format!(
+            "{}{}",
+            &rel[..rel.len() - 1],
+            if rel.ends_with('0') { '1' } else { '0' }
+        ),
+    ];
+    for url in &tampered {
+        assert_eq!(open(url, &[]).0, 403, "{url}");
+    }
+    let (_, query) = rel.split_once('?').unwrap();
+    assert_eq!(
+        http_req(port, "PUT", &rel, &[("If-None-Match", "*")], Some(b"x")).0,
+        401
+    );
+    assert_eq!(open(&format!("/api?{query}"), &[]).0, 401);
+    assert_eq!(open(&format!("/uploads/x?{query}"), &[]).0, 401);
+    // A wrong token is not rescued by a link.
+    assert_eq!(open(&rel, &[("Authorization", "Bearer nope")]).0, 401);
+
+    // Pinned to a revision: it stops working when the file changes.
+    let (_, h, _) = open("/files/assets/clip.bin", &[auth]);
+    let rev = header(&h, "x-vaultdb-revision").unwrap().to_string();
+    let (_, out) = sign(json!({"path": "assets/clip.bin", "revision": rev}));
+    let pinned = out["relative_url"].as_str().unwrap().to_string();
+    let (s, h, _) = open(&pinned, &[]);
+    assert_eq!(
+        (
+            s,
+            header(&h, "cache-control").unwrap().contains("immutable")
+        ),
+        (200, true)
+    );
+    std::fs::write(vault.join("assets/clip.bin"), b"changed").unwrap();
+    assert_eq!(open(&pinned, &[]).0, 409);
+
+    // Links expire.
+    let (_, out) = sign(json!({"path": "Home.md", "expires_in": 1}));
+    let short = out["relative_url"].as_str().unwrap().to_string();
+    assert_eq!(open(&short, &[]).0, 200);
+    std::thread::sleep(Duration::from_millis(2100));
+    let (s, _, body) = open(&short, &[]);
+    assert_eq!(s, 403);
+    assert!(String::from_utf8_lossy(&body).contains("expired"));
+
+    // What cannot be linked: a missing file, VaultDB's own files, odd values.
+    for (args, want) in [
+        (json!({"path": "assets/nope.png"}), 404),
+        (json!({"path": ".vaultdb/server.token"}), 400),
+        (json!({"path": "../outside.txt"}), 400),
+        (json!({"path": "assets"}), 400),
+        (json!({"path": "Home.md", "expires_in": 100000}), 400),
+        (json!({"path": "Home.md", "expires_in": 0}), 400),
+        (json!({"path": "Home.md", "size": 0}), 400),
+        (json!({"path": "Home.md", "revision": "abc"}), 400),
+    ] {
+        let (s, out) = sign(args.clone());
+        assert_eq!(s, want, "{args}: {out}");
+    }
+
+    // Rotating the key (with the token) revokes every link.
+    let (_, out) = sign(json!({"path": "Home.md"}));
+    let before = out["relative_url"].as_str().unwrap().to_string();
+    assert_eq!(open(&before, &[]).0, 200);
+    drop(server);
+    let _server = KillOnDrop(
+        Command::new(BIN)
+            .arg("-C")
+            .arg(&vault)
+            .args(["serve", "--port", &port.to_string(), "--rotate-token"])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            TcpStream::connect(("127.0.0.1", port)).is_ok()
+        }),
+        "server did not restart"
+    );
+    assert_eq!(open(&before, &[]).0, 403);
 }

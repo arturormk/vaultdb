@@ -75,7 +75,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   JSON API (`POST /api/<operation>`), both over `src/ops.rs`, and
   `GET`/`PUT /files/<path>` (streamed bytes, ranges, scaled images, uploads
   staged in `.vaultdb/uploads/`; `src/files.rs`, D23), resumable tus uploads
-  at `/uploads` (`src/tus.rs`, D24); the file watcher
+  at `/uploads` (`src/tus.rs`, D24), signed links to files for browsers
+  (`src/links.rs`, key in `.vaultdb/link.key`, D25); the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,

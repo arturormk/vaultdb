@@ -11,6 +11,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const TOKEN_FILE: &str = "server.token";
+/// The key that signs links to files (D25): separate from the token, so a
+/// link never reveals it, and rotated with it.
+pub const LINK_KEY_FILE: &str = "link.key";
 
 /// 32 random bytes as hex.
 fn generate() -> io::Result<String> {
@@ -57,10 +60,30 @@ fn private(m: &std::fs::Metadata) -> bool {
 /// `rotate`, or when the existing file is not private or not a valid token).
 /// Returns the token and the file holding it.
 pub fn load_or_create(vault_root: &Path, rotate: bool) -> io::Result<(String, PathBuf)> {
+    load_or_create_secret(vault_root, TOKEN_FILE, rotate)
+}
+
+/// The key that signs links to files: the existing one, or a new one (also
+/// when `rotate`, which revokes every link made with the old key).
+pub fn link_key(vault_root: &Path, rotate: bool) -> io::Result<[u8; 32]> {
+    let (hex, _) = load_or_create_secret(vault_root, LINK_KEY_FILE, rotate)?;
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(io::Error::other)?;
+    }
+    Ok(key)
+}
+
+/// A private file in `.vaultdb/` holding 32 random bytes as hex.
+fn load_or_create_secret(
+    vault_root: &Path,
+    name: &str,
+    rotate: bool,
+) -> io::Result<(String, PathBuf)> {
     let dir = vault_root.join(".vaultdb");
     refuse_symlink(&dir)?;
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(TOKEN_FILE);
+    let path = dir.join(name);
     refuse_symlink(&path)?;
     if !rotate
         && let Ok(m) = std::fs::symlink_metadata(&path)
@@ -79,7 +102,7 @@ pub fn load_or_create(vault_root: &Path, rotate: bool) -> io::Result<(String, Pa
     let token = generate()?;
     // Write a private temp beside it, then rename over: never a moment where
     // the file exists with a partial token or wider permissions.
-    let tmp = dir.join(format!(".{TOKEN_FILE}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = open_options().write(true).create_new(true).open(&tmp)?;
     f.write_all(token.as_bytes())?;

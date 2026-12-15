@@ -8,11 +8,13 @@
 //!
 //! HTTP listens on loopback only, refuses requests whose `Host` (or `Origin`)
 //! is not a loopback name (DNS rebinding), and requires the vault's bearer
-//! token ([`auth`]) on every route.
+//! token ([`auth`]) on every route. The one exception: `GET`/`HEAD
+//! /files/<path>` with a signed link made by `sign_url` ([`links`]).
 
 pub mod auth;
 pub mod core;
 mod files;
+pub mod links;
 pub mod log;
 pub mod mcp;
 pub mod ops;
@@ -66,7 +68,7 @@ pub fn start(root: &Path, opts: ServeOptions, log: &Log) -> Result<Handle, BoxEr
 /// MCP over stdin/stdout until the client disconnects.
 pub async fn serve_stdio(handle: Handle, log: Log) -> Result<(), BoxError> {
     log.line("[start] MCP over stdio");
-    let service = mcp::VaultMcp::new(handle, log.clone())
+    let service = mcp::VaultMcp::new(handle, log.clone(), None)
         .serve(rmcp::transport::stdio())
         .await?;
     service.waiting().await?;
@@ -74,11 +76,13 @@ pub async fn serve_stdio(handle: Handle, log: Log) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The HTTP application: `/mcp` and `/api/<operation>`.
-pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
-    let (h2, l2) = (handle.clone(), log.clone());
+/// The HTTP application: `/mcp`, `/api/<operation>`, `/files`, `/uploads`.
+/// `links` signs and checks links to files.
+pub fn router(handle: Handle, log: Log, token: String, links: links::Links) -> axum::Router {
+    let links = Arc::new(links);
+    let (h2, l2, k2) = (handle.clone(), log.clone(), links.clone());
     let mcp = StreamableHttpService::new(
-        move || Ok(mcp::VaultMcp::new(h2.clone(), l2.clone())),
+        move || Ok(mcp::VaultMcp::new(h2.clone(), l2.clone(), Some(k2.clone()))),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
@@ -97,10 +101,11 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
         .with_state(Api {
             core: handle,
             log: log.clone(),
+            links: Some(links.clone()),
         })
         .route_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(
-            Arc::new(token),
+            Arc::new(Access { token, links }),
             require_token,
         ))
         .layer(middleware::from_fn(local_only))
@@ -115,13 +120,15 @@ pub const BODY_LIMIT: usize = 24 << 20;
 /// Serve HTTP on a loopback address until the process is stopped.
 ///
 /// `token` is the bearer token every request must carry, and `token_file`
-/// the file it was read from (see [`auth::load_or_create`]).
+/// the file it was read from (see [`auth::load_or_create`]); `link_key`
+/// signs links to files ([`auth::link_key`]).
 pub async fn serve_http(
     handle: Handle,
     log: Log,
     addr: SocketAddr,
     token: String,
     token_file: &Path,
+    link_key: [u8; 32],
 ) -> Result<(), BoxError> {
     if !addr.ip().is_loopback() {
         return Err(format!(
@@ -141,7 +148,8 @@ pub async fn serve_http(
     for line in auth::client_help(&format!("http://{bound}/mcp"), token_file) {
         log.line(&format!("[help] {line}"));
     }
-    axum::serve(listener, router(handle, log.clone(), token))
+    let links = links::Links::new(link_key, format!("http://{bound}"));
+    axum::serve(listener, router(handle, log.clone(), token, links))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
@@ -154,6 +162,36 @@ pub async fn serve_http(
 pub(crate) struct Api {
     core: Handle,
     log: Log,
+    links: Option<Arc<links::Links>>,
+}
+
+/// What `require_token` accepts: the token, or a signed link to a file.
+struct Access {
+    token: String,
+    links: Arc<links::Links>,
+}
+
+/// Make a signed link: the path checked on the engine thread, then signed.
+/// Over stdio there is no HTTP server for a link to reach.
+pub(crate) async fn sign_url(
+    core: &Handle,
+    links: Option<&links::Links>,
+    a: ops::SignUrlArgs,
+) -> ops::Res<ops::SignUrlOut> {
+    let Some(links) = links else {
+        return Err(ops::Failure {
+            kind: ops::Kind::BadRequest,
+            message: "links need the HTTP server: run `vaultdb serve --port N`".into(),
+        });
+    };
+    let grant = core.call(move |v| ops::sign_url_check(v, &a)).await?;
+    let (relative_url, url) = links.sign(&grant);
+    Ok(ops::SignUrlOut {
+        url,
+        relative_url,
+        expires: links::iso_utc(grant.exp),
+        path: grant.path,
+    })
 }
 
 async fn api_list() -> axum::Json<serde_json::Value> {
@@ -171,6 +209,21 @@ async fn api_call(
     api.log.line(&format!("[api] {op}"));
     let result = if op == "read_file" {
         read_file(&api, args).await
+    } else if op == "sign_url" {
+        match serde_json::from_value(args) {
+            Ok(a) => sign_url(&api.core, api.links.as_deref(), a)
+                .await
+                .and_then(|o| {
+                    serde_json::to_value(o).map_err(|e| ops::Failure {
+                        kind: ops::Kind::Internal,
+                        message: e.to_string(),
+                    })
+                }),
+            Err(e) => Err(ops::Failure {
+                kind: ops::Kind::BadRequest,
+                message: format!("invalid arguments: {e}"),
+            }),
+        }
     } else {
         api.core.call(move |v| ops::dispatch(v, &op, args)).await
     };
@@ -260,21 +313,46 @@ async fn local_only(req: Request, next: Next) -> Response {
 }
 
 /// Every route needs `Authorization: Bearer <token>`.
-async fn require_token(State(token): State<Arc<String>>, req: Request, next: Next) -> Response {
+async fn require_token(State(access): State<Arc<Access>>, req: Request, next: Next) -> Response {
     let header = req
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok());
-    if auth::check(header, &token) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [("www-authenticate", "Bearer")],
-            "unauthorized: send `Authorization: Bearer <token>`; the token is in <vault>/.vaultdb/server.token",
-        )
-            .into_response()
+    if auth::check(header, &access.token) {
+        return next.run(req).await;
     }
+    // A signed link: only to read a file, and only without a token header
+    // (a wrong token is refused, not rescued by a link).
+    let reading = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    if header.is_none()
+        && reading
+        && let Some(raw) = req.uri().path().strip_prefix("/files/")
+        && let Some(query) = req.uri().query()
+        && query.split('&').any(|p| p.starts_with("sig="))
+    {
+        return match access.links.verify(raw, query, links::now()) {
+            Ok(_) => next.run(req).await,
+            Err(links::Refused::Expired) => (
+                StatusCode::FORBIDDEN,
+                "this link has expired: ask for a new one (sign_url)",
+            )
+                .into_response(),
+            Err(_) => (
+                StatusCode::FORBIDDEN,
+                "this link is not valid: it was changed, or made with another key",
+            )
+                .into_response(),
+        };
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [("www-authenticate", "Bearer")],
+        "unauthorized: send `Authorization: Bearer <token>`; the token is in <vault>/.vaultdb/server.token",
+    )
+        .into_response()
 }
 
 async fn trace(State(log): State<Log>, req: Request, next: Next) -> Response {

@@ -507,7 +507,8 @@ HTTP is protected in three ways:
   - The server creates the token on its first start, in
     `<vault>/.vaultdb/server.token`, readable only by you.
   - Restarts reuse it, so configured clients keep working.
-  - `vaultdb serve --rotate-token` replaces it.
+  - `vaultdb serve --rotate-token` replaces it, and the key of signed links
+    (`.vaultdb/link.key`), so every link made before stops working.
 
 MCP over stdio needs no token: only the program that starts the server can
 talk to it.
@@ -558,6 +559,7 @@ its real address and token path filled in.
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
 | `read_file` | read | Look at an image (PNG, JPEG, GIF, WebP): the image itself, scaled so its longer side is at most `size` (128–2048, default 1024). Over MCP it is image content, so agents see it. |
+| `sign_url` | read | A link a browser can open without the token: one file (image, video, audio, PDF, …), optionally scaled or pinned to a revision, for an hour by default and a day at most. Needs the HTTP server. |
 | `read_note` | read | A file's content, properties and revision. `"part": "body"` returns only the text after the frontmatter, so clients never strip it themselves. For an image, PDF or other binary file: its size, type, image dimensions, the notes linking to it, and its revision (`file`). |
 | `update_properties` | write | Set and/or remove properties: `path`, `expected_revision`, `set` (JSON values, written as YAML of the same type), `remove`. |
 | `edit_body` | write | Edit the body without rewriting the rest: `path`, `expected_revision`, `edits` (`set_task`, `append`, `replace_section`, `replace_text`; see [Editing note bodies](#editing-note-bodies)). Returns the new revision and the lines each edit wrote. |
@@ -582,7 +584,9 @@ reference, with every operation, error and header, is
 [`docs/JSON-API.md`](docs/JSON-API.md).
 
 `GET /files/<path>` returns any file's bytes, streamed, with range requests
-so video players can seek. `?size=N` returns an image scaled down (cached
+so video players can seek. `sign_url` makes a link to one file that works
+without the token for a limited time, so web pages can use vault images,
+videos and PDFs in `<img>`, `<video>` and `<iframe>`. `?size=N` returns an image scaled down (cached
 in `.vaultdb/thumbs/`, never in the vault). The ETag is the file's revision,
 and `?rev=` pins one. `PUT /files/<path>` uploads a file of up to 4 GB as raw
 bytes. It needs `If-None-Match: *` to create or `If-Match: "<revision>"` to

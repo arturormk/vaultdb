@@ -36,6 +36,8 @@ retrying. Paths are relative to the vault, like \"Projects/Alpha.md\".";
 pub struct VaultMcp {
     core: Handle,
     log: Log,
+    /// Signs links to files; `None` over stdio, where no HTTP server runs.
+    links: Option<std::sync::Arc<crate::links::Links>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -76,12 +78,38 @@ impl VaultMcp {
 
 #[tool_router]
 impl VaultMcp {
-    pub fn new(core: Handle, log: Log) -> Self {
+    pub fn new(core: Handle, log: Log, links: Option<std::sync::Arc<crate::links::Links>>) -> Self {
         Self {
             core,
             log,
+            links,
             tool_router: Self::tool_router(),
         }
+    }
+
+    #[tool(
+        description = "Make a link to a file of the vault that a browser can open without the \
+                       server's token: for <img>, <video> or <audio> in a web page, or for the \
+                       user to click. Any file: image, video, audio, PDF, note. With size, an \
+                       image comes scaled down. The link only reads that one file and expires \
+                       (default 1 hour, at most a day); with revision it serves only that \
+                       version. Works with the HTTP server (vaultdb serve --port).",
+        annotations(read_only_hint = true)
+    )]
+    async fn sign_url(
+        &self,
+        Parameters(a): Parameters<ops::SignUrlArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::SignUrlOut>, String> {
+        self.note("sign_url", &ctx, &format!("{:?}", a.path));
+        crate::sign_url(&self.core, self.links.as_deref(), a)
+            .await
+            .map(Json)
+            .map_err(|e| {
+                self.log
+                    .line(&format!("[mcp] sign_url failed: {}", e.message));
+                e.message
+            })
     }
 
     #[tool(

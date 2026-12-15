@@ -7,13 +7,18 @@ arguments and results, because both call the same code
 for programs: each call is one stateless `POST` with no session and no
 JSON-RPC envelope.
 
+Files travel as plain HTTP beside the operations: `GET /files/<path>` with
+ranges and scaled images, `PUT /files/<path>` and resumable tus uploads for
+writing, and signed links so browsers can load vault files.
+
 - [Starting the server](#starting-the-server)
 - [Authentication and access](#authentication-and-access)
 - [Requests and responses](#requests-and-responses)
 - [Errors](#errors)
 - [Revisions and concurrency](#revisions-and-concurrency)
 - [Files and images](#files-and-images): `GET /files/<path>`, range requests,
-  scaled images, uploads with `PUT`, [resumable uploads (tus)](#resumable-uploads-tus)
+  scaled images, [signed links](#signed-links) for browsers, uploads with `PUT`,
+  [resumable uploads (tus)](#resumable-uploads-tus)
 - [Operations](#operations): [reading](#reading) · [writing notes](#writing-notes) ·
   [moving and deleting](#moving-and-deleting) · [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
@@ -31,7 +36,7 @@ vaultdb -C /path/to/vault serve --port 9000
 | `--port N` | HTTP port on 127.0.0.1 (default 8765). |
 | `--no-watch` | Don't watch the vault: the index is synced at start only. |
 | `--log <file>` | Append the log to a file instead of stderr. |
-| `--rotate-token` | Replace the access token (see below). |
+| `--rotate-token` | Replace the access token (see below) and the key of signed links, revoking every link. |
 
 At startup the server syncs the index, then starts a file watcher, so changes
 made in Obsidian or other editors show up in queries within about 100 ms.
@@ -43,7 +48,8 @@ port. Both share one engine, one index and one serialized write path.
 
 ## Authentication and access
 
-Every request, including `GET /api`, needs the vault's token:
+Every request, including `GET /api`, needs the vault's token. The one
+exception is reading a file through a [signed link](#signed-links).
 
 ```
 Authorization: Bearer <token>
@@ -53,6 +59,8 @@ Authorization: Bearer <token>
   and the file is mode 0600, so only the vault's owner can read it.
 - The server creates the token on its first start, and restarts reuse it.
   `--rotate-token` replaces it, and clients must then read the file again.
+  It also replaces the key of signed links (`.vaultdb/link.key`), so every
+  link made before stops working.
 - Read the token from the file when your client starts. Don't copy it into
   configuration.
 
@@ -76,6 +84,8 @@ user. Remote access is deliberately not offered.
 | `PUT /files/<path>` | Upload a file's raw bytes, up to 4 GB. See [Uploading with PUT](#uploading-with-put). |
 | `/uploads` | Resumable uploads with the tus protocol. See [Resumable uploads (tus)](#resumable-uploads-tus). |
 
+For `POST /api/<operation>`:
+
 - Send `Content-Type: application/json`. Without it the server answers 415.
 - An empty body counts as `{}`. Only `vault_info` takes no arguments.
 - Unknown argument names are ignored, except inside `edit_body` edits, where
@@ -84,7 +94,8 @@ user. Remote access is deliberately not offered.
   them as `null`. Write results always include `warning`,
   `preserved_external_copy` and `previous_revision`, which may be `null`.
 - Limits: a `limit` argument is silently clamped to 1–1000. A request body is
-  at most 24 MB, enough for a 16 MB attachment in base64.
+  at most 24 MB, enough for a 16 MB attachment in base64. File uploads
+  (`PUT` and tus) are streamed and may be up to 4 GB.
 - Paths are vault-relative with forward slashes, such as
   `Projects/Alpha.md`. Absolute paths, `..`, symlinks out of the vault and
   hidden folders not on the include list are refused.
@@ -112,8 +123,22 @@ shape:
 |---|---|
 | 400 | The body is not valid JSON. |
 | 401 | The token is missing or wrong. The response has a `WWW-Authenticate: Bearer` header. |
-| 403 | The `Host` or `Origin` is not a loopback name. |
+| 403 | The `Host` or `Origin` is not a loopback name, or a [signed link](#signed-links) was changed, expired, or made with a key since rotated. |
 | 415 | `Content-Type` is not `application/json`. |
+
+`/files` and `/uploads` use HTTP's own statuses besides these. The ones that
+are errors carry the same JSON error object:
+
+| Status | Where | Meaning |
+|---|---|---|
+| 206 | `GET /files` | Partial content: the byte range asked for. |
+| 304 | `GET /files` | Not modified: the ETag in `If-None-Match` is still current. |
+| 409 | `GET /files?rev=`, tus `PATCH` | The file is not at that revision; or a tus piece was sent at the wrong offset. |
+| 412 | `PUT /files`, tus | The precondition failed: the file exists, or is not at the revision given (`kind: "conflict"`). For tus, also a missing or unsupported `Tus-Resumable`. |
+| 413 | `PUT /files`, tus | Over 4 GB, or more bytes than `Upload-Length`. |
+| 416 | `GET /files` | No requested byte is inside the file. |
+| 423 | tus | Another request is adding to the same upload. Retry shortly. |
+| 428 | `PUT /files` | Neither `If-None-Match: *` nor `If-Match` was sent. |
 
 **A 2xx response means the change is on disk.** The API never reports a
 failed write as done (C14), and a write that returns an error changed
@@ -139,7 +164,10 @@ its content. `read_note`, `query` (the `revision` column of `documents` and
   `preserved_external_copy` naming the file that holds the other version
   (`Name.conflict.<UTC time>.md`). Show those to a person.
   `vault_info.conflict_copies` counts them.
-- `create_note` and `attach_file` never replace an existing file.
+- `create_note`, `attach_file`, `PUT` with `If-None-Match: *` and tus
+  uploads without `expected_revision` never replace an existing file.
+- Over plain HTTP the revision is the ETag: `GET /files` returns it, and
+  `PUT /files` takes it back in `If-Match` to replace a file.
 - Writes are serialized: the server applies them one at a time, and across
   processes the vault write lock does the same.
 
@@ -168,9 +196,10 @@ curl -s -H "Authorization: Bearer $TOKEN" -o photo.jpg \
 - **Any file** can be fetched, notes included. `Content-Type` comes from the
   bytes when they identify a format, else from the extension
   (`text/markdown; charset=utf-8` for notes).
-- **The token is required** here too. A browser's `<img src>` can't send it,
-  so web clients should fetch the image with the header and show it through
-  `URL.createObjectURL`.
+- **The token is required** here too, except with a
+  [signed link](#signed-links). A browser's `<img src>` and `<video src>`
+  can't send the token, so web pages use signed links (or fetch with the
+  header and show the result through `URL.createObjectURL`).
 
 | Query parameter | Effect |
 |---|---|
@@ -224,9 +253,83 @@ players and download managers do this to seek and to resume.
 - Ranges and `size` don't combine: a scaled image always comes whole.
 
 **Video in a web page.** `<video src>` can't send the token, just as
-`<img src>` can't. Players that can send a header, such as mpv
-(`--http-header-fields`), VLC and ffmpeg (`-headers`), play and seek vault
-videos directly. Signed URLs for browsers are not offered yet.
+`<img src>` can't: give it a [signed link](#signed-links), and it plays and
+seeks with ranges like any player. Players that can send a header, such as
+mpv (`--http-header-fields`), VLC and ffmpeg (`-headers`), play vault videos
+with the token directly.
+
+### Scaled images
+
+- **Output format:** an image with an alpha channel becomes PNG, anything
+  else becomes JPEG at quality 85. EXIF orientation is applied, so phone
+  photos come out the right way up. An animated GIF gives its first frame.
+- **Caching:** scaled images are derived data, like the index. They're
+  cached in `.vaultdb/thumbs/`, never in the vault, keyed by the original's
+  revision and the size. A changed image gets new entries, and entries for
+  revisions no longer in the vault are pruned on sync. Deleting the folder
+  is always safe.
+- **Cost** (a real vault of 985 images, mostly 2 MB screenshots, release
+  build): about 45 ms per image the first time at 256 px and 80 ms at
+  1024 px, then about 2 ms from the cache.
+- **Limits:** VaultDB doesn't decode images over 16,384 pixels on a side or
+  that would need more than 512 MB. It handles one file read per CPU at a
+  time, and at most 4 image decodes at once. An image it can't decode gives
+  a 400 ("cannot scale …"). Its bytes can still be fetched without `size`.
+
+### Signed links
+
+A signed link lets a browser load one vault file without the token: for
+`<img>`, `<video>`, `<audio>`, an `<iframe>` with a PDF, or a link for a
+person to click. Any file can be linked, notes included. Make one with the
+`sign_url` operation (JSON API or MCP), which needs the token as always:
+
+```sh
+curl -s localhost:8765/api/sign_url -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' -d '{"path": "Attachments/talk.webm"}'
+```
+
+```json
+{"url": "http://127.0.0.1:8765/files/Attachments/talk.webm?exp=1797352425&sig=3dff58e0…",
+ "relative_url": "/files/Attachments/talk.webm?exp=1797352425&sig=3dff58e0…",
+ "path": "Attachments/talk.webm", "expires": "2026-12-15T22:33:45Z"}
+```
+
+| Argument | Type | |
+|---|---|---|
+| **`path`** | string | The file. It must exist and be one the API may read. |
+| `size` | integer | For an image: the link serves it scaled, as `?size=` does. |
+| `revision` | string | The link serves only this version: it gives 409 once the file changes, and browsers may cache it for good. Without it, the link follows the file. |
+| `expires_in` | integer | Seconds the link works: default 3600 (an hour), at most 86400 (a day). |
+
+- **What a link allows:** `GET` and `HEAD` of that one path, with the
+  `size` and revision it was made with, until it expires. Ranges, ETags and
+  `If-None-Match` work as with the token. It never allows writing (`PUT`,
+  `/uploads`) or `/api`.
+- **Tamper-proof:** the `sig` parameter is a keyed hash of exactly the path,
+  `size`, `rev` and `exp`. Changing any of them, or adding a parameter,
+  gives 403. So does an expired link, with a message saying so. A request
+  that sends an `Authorization` header is judged by the header alone, so a
+  wrong token is never rescued by a link.
+- **Revoking:** the key is `.vaultdb/link.key`, separate from the token so a
+  link never reveals the token. `vaultdb serve --rotate-token` replaces both
+  and so revokes every link. Making links needs the HTTP server; over MCP on
+  stdio `sign_url` says so.
+- **A link is a credential** for one file until it expires: share it as you
+  would the file. The server logs paths, never the query that holds the
+  signature, and file responses send `Referrer-Policy: no-referrer`, so a
+  file opened from a link doesn't pass the link on.
+- **Content stays sandboxed.** A browser now opens vault files straight from
+  the server, so the protections above matter: an SVG opened through a link
+  can't run its scripts (checked in Chrome), and HTML is a download.
+- **Pages on other sites.** Browsers restrict public websites from loading
+  `127.0.0.1` (Private Network Access), so links work in pages served from
+  this machine (`localhost`) and in local apps, not reliably in a page on
+  the internet. Scripts in a page can display linked files but not read
+  their bytes, since the server sends no CORS headers.
+- **Checked in Chrome** (headless, a page on another `localhost` port): an
+  image scaled to 256 px, a WebM seeked to 0:30 and played, an MP4 seeked to
+  0:45, Ogg audio to 0:15, a PDF in an `<iframe>` shown by Chrome's viewer.
+  Tampered and expired links didn't load.
 
 ### Uploading with PUT
 
@@ -339,24 +442,6 @@ new tus.Upload(file, {
   committed an identical file (`tools/tus-check/`). A 190 MB upload in 16 MB
   pieces took 0.56 s on a release build.
 
-### Scaled images
-
-- **Output format:** an image with an alpha channel becomes PNG, anything
-  else becomes JPEG at quality 85. EXIF orientation is applied, so phone
-  photos come out the right way up. An animated GIF gives its first frame.
-- **Caching:** scaled images are derived data, like the index. They're
-  cached in `.vaultdb/thumbs/`, never in the vault, keyed by the original's
-  revision and the size. A changed image gets new entries, and entries for
-  revisions no longer in the vault are pruned on sync. Deleting the folder
-  is always safe.
-- **Cost** (a real vault of 985 images, mostly 2 MB screenshots, release
-  build): about 45 ms per image the first time at 256 px and 80 ms at
-  1024 px, then about 2 ms from the cache.
-- **Limits:** VaultDB doesn't decode images over 16,384 pixels on a side or
-  that would need more than 512 MB. It handles one file read per CPU at a
-  time, and at most 4 image decodes at once. An image it can't decode gives a 400 ("cannot scale …").
-  Its bytes can still be fetched without `size`.
-
 ## Operations
 
 | Operation | Kind | Purpose |
@@ -368,6 +453,7 @@ new tus.Upload(file, {
 | [`read_note`](#read_note) | read | One file with its revision. |
 | [`read_notes`](#read_notes) | read | Up to 20 files in one call. |
 | [`read_file`](#read_file) | read | An image, scaled, as base64. |
+| [`sign_url`](#signed-links) | read | A link a browser can open without the token. |
 | [`update_properties`](#update_properties) | write | Set and remove frontmatter properties. |
 | [`edit_body`](#edit_body) | write | Targeted edits to a note's body. |
 | [`create_note`](#create_note) | write | A new note, never replacing anything. |
@@ -771,25 +857,23 @@ move an attachment, use `move_note`. To delete one, use `delete_note`.
 
 ## A client in Python
 
-This is a minimal client with the read, change and retry loop that every
-writer should follow:
+This is a minimal client, standard library only. It has the read, change and
+retry loop that every writer should follow, and streams files both ways:
 
 ```python
-import json, pathlib, urllib.request, urllib.error
+import json, os, pathlib, shutil, urllib.parse, urllib.request, urllib.error
 
 class VaultDB:
     def __init__(self, vault, port=8765):
-        self.base = f"http://127.0.0.1:{port}/api/"
+        self.root = f"http://127.0.0.1:{port}"
         self.token = (pathlib.Path(vault) / ".vaultdb/server.token").read_text().strip()
 
-    def call(self, op, **args):
+    def _send(self, url, data=None, method=None, headers=()):
         req = urllib.request.Request(
-            self.base + op, data=json.dumps(args).encode(),
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"})
+            self.root + url, data=data, method=method,
+            headers={"Authorization": f"Bearer {self.token}", **dict(headers)})
         try:
-            with urllib.request.urlopen(req) as r:
-                return json.load(r)
+            return urllib.request.urlopen(req)
         except urllib.error.HTTPError as e:
             body = e.read().decode()
             try:
@@ -797,6 +881,26 @@ class VaultDB:
             except (ValueError, KeyError):
                 err = {"kind": "http", "message": body}
             raise VaultError(e.code, err["kind"], err["message"]) from None
+
+    def call(self, op, **args):
+        with self._send(f"/api/{op}", json.dumps(args).encode(),
+                        headers={"Content-Type": "application/json"}) as r:
+            return json.load(r)
+
+    def download(self, path, dest):
+        """Save a vault file to `dest`, streamed. Returns its revision."""
+        with self._send("/files/" + urllib.parse.quote(path)) as r, open(dest, "wb") as f:
+            shutil.copyfileobj(r, f)
+            return r.headers["X-VaultDB-Revision"]
+
+    def upload(self, path, src, replace=None):
+        """Create `path` from the local file `src` (never replacing anything),
+        or with `replace=<revision>` replace the file at that revision."""
+        cond = {"If-Match": f'"{replace}"'} if replace else {"If-None-Match": "*"}
+        with open(src, "rb") as f:
+            with self._send("/files/" + urllib.parse.quote(path), data=f, method="PUT",
+                            headers={"Content-Length": str(os.path.getsize(src)), **cond}) as r:
+                return json.load(r)
 
 class VaultError(Exception):
     def __init__(self, status, kind, message):
@@ -819,7 +923,14 @@ def close_project(path, attempts=3):
             if e.kind != "conflict":
                 raise                          # re-read and decide again on conflict
     raise RuntimeError(f"{path} keeps changing; giving up")
+
+talk = db.upload("Attachments/talk.webm", "talk.webm")      # 412 if it exists
+link = db.call("sign_url", path="Attachments/talk.webm")["url"]  # for a <video src>
 ```
+
+`upload` streams the file, so it suits files of any size up to 4 GB. For
+large files over a connection that may break, use a tus client instead
+([tuspy](https://github.com/tus/tus-py-client)).
 
 ## Limits
 
@@ -841,9 +952,9 @@ def close_project(path, attempts=3):
   reads all of it to compute its revision (about 0.4 s per GB); later ones
   start at once. An upload is hashed as it arrives and again when it is
   committed.
-- **No signed URLs.** A browser's `<img>` or `<video>` can't fetch vault
-  files, because it can't send the token. Browser code can still fetch with
-  the header, and upload with tus-js-client.
+- **Links are bearer credentials.** A signed link reads one file without the
+  token until it expires (at most a day); only rotating the key revokes
+  links early, and that revokes all of them.
 - **Linux.** Atomic verified writes use `RENAME_EXCHANGE`, and moves that
   rewrite links need `renameat2`. See [README.md, Limitations](../README.md#limitations).
 - **Unstable.** The API is at 0.1.0, and operations and fields may still

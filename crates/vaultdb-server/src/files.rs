@@ -143,6 +143,9 @@ fn common_headers(etag: &str, revision: &str, cache: &str) -> HeaderMap {
     set(&mut h, header::CACHE_CONTROL, cache);
     set(&mut h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(&mut h, header::CONTENT_SECURITY_POLICY, SANDBOX);
+    // A signed link in the URL must not leak through the Referer of
+    // whatever a served file links to.
+    set(&mut h, header::REFERRER_POLICY, "no-referrer");
     set(
         &mut h,
         header::HeaderName::from_static("x-vaultdb-revision"),
