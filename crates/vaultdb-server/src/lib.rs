@@ -103,7 +103,11 @@ pub fn router(handle: Handle, log: Log, token: String, links: links::Links) -> a
             log: log.clone(),
             links: Some(links.clone()),
         })
-        .route_service("/mcp", mcp)
+        .merge(
+            axum::Router::new()
+                .route_service("/mcp", mcp)
+                .layer(middleware::from_fn(session_closed)),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::new(Access { token, links }),
             require_token,
@@ -310,6 +314,19 @@ async fn local_only(req: Request, next: Next) -> Response {
         )
             .into_response()
     }
+}
+
+/// A closed MCP session (`DELETE /mcp`) answers 204, not rmcp's 202. The
+/// spec names no status for it, and the official Python SDK warns
+/// "Session termination failed: 202" on anything but 200 or 204.
+async fn session_closed(req: Request, next: Next) -> Response {
+    let delete = req.method() == axum::http::Method::DELETE;
+    let mut resp = next.run(req).await;
+    if delete && resp.status() == StatusCode::ACCEPTED {
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        *resp.body_mut() = axum::body::Body::empty();
+    }
+    resp
 }
 
 /// Every route needs `Authorization: Bearer <token>`.

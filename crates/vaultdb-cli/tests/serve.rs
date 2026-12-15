@@ -680,6 +680,20 @@ fn http_api_mcp_and_watcher() {
         "{body}"
     );
 
+    // Closing a session answers 204 (the Python SDK warns on 202), and the
+    // session is gone afterwards.
+    let (s, h, _) = http_req(port, "POST", "/mcp", &mcp_h, Some(init.as_bytes()));
+    assert_eq!(s, 200);
+    let sid = header(&h, "mcp-session-id").unwrap().to_string();
+    let close = [auth, ("Mcp-Session-Id", sid.as_str())];
+    let (s, _, body) = http_req(port, "DELETE", "/mcp", &close, None);
+    assert_eq!(s, 204, "{}", String::from_utf8_lossy(&body));
+    assert!(body.is_empty());
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let gone = [mcp_h[0], mcp_h[1], auth, ("Mcp-Session-Id", sid.as_str())];
+    let (s, _, _) = http_req(port, "POST", "/mcp", &gone, Some(list.as_bytes()));
+    assert!(s >= 400, "a closed session still answered {s}");
+
     // DNS rebinding: a foreign Host or Origin is refused on every route.
     assert_eq!(
         http(port, "POST", "/mcp", "evil.example", &mcp_h, init).0,
