@@ -20,7 +20,8 @@ writing, and signed links so browsers can load vault files.
   scaled images, [signed links](#signed-links) for browsers, uploads with `PUT`,
   [resumable uploads (tus)](#resumable-uploads-tus)
 - [Operations](#operations): [reading](#reading) · [writing notes](#writing-notes) ·
-  [moving and deleting](#moving-and-deleting) · [attachments](#attachments)
+  [moving and deleting](#moving-and-deleting) · [several changes at once](#batch) ·
+  [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
 - [Limits](#limits)
 
@@ -164,6 +165,8 @@ its content. `read_note`, `query` (the `revision` column of `documents` and
   `preserved_external_copy` naming the file that holds the other version
   (`Name.conflict.<UTC time>.md`). Show those to a person.
   `vault_info.conflict_copies` counts them.
+- To change several notes together, use [`batch`](#batch): every change, or
+  none.
 - `create_note`, `attach_file`, `PUT` with `If-None-Match: *` and tus
   uploads without `expected_revision` never replace an existing file.
 - Over plain HTTP the revision is the ETag: `GET /files` returns it, and
@@ -460,6 +463,7 @@ new tus.Upload(file, {
 | [`replace_note`](#replace_note) | write | Rewrite a whole note. |
 | [`move_note`](#move_note) | write | Move or rename a note, attachment or folder, updating links. |
 | [`delete_note`](#delete_note) | write | Move to `.trash/`, or delete for good. |
+| [`batch`](#batch) | write | Several changes as one transaction: all or none. |
 | [`attach_file`](#attach_file) | write | Add a binary file at an exact path, optionally embedding it. |
 | [`replace_file`](#replace_file) | write | New version of an attachment. |
 
@@ -494,6 +498,7 @@ properties and folders exist.
 |---|---|---|
 | **`sql`** | string | One `SELECT` in VaultDB SQL. |
 | `limit` | integer | Maximum rows. Default 100, at most 1000. |
+| `params` | array \| object | Values for the placeholders in `sql`: an array for `?`, `?2`, or an object for `:name`. See [Placeholders](#placeholders). |
 
 ```json
 {"sql": "SELECT path, status, budget FROM documents WHERE type = 'project' ORDER BY budget"}
@@ -516,6 +521,36 @@ properties and folders exist.
 
 The full dialect is in [README.md, VaultDB SQL](../README.md#vaultdb-sql).
 
+##### Placeholders
+
+Put values that come from outside (names, user input, numbers) in `params`,
+never into the SQL text:
+
+```json
+{"sql": "SELECT path FROM documents WHERE channel = :channel AND seq > :since ORDER BY seq",
+ "params": {"channel": "vaultdb-dev", "since": 41}}
+```
+
+| Placeholder | Takes its value from |
+|---|---|
+| `?` | The array, in order. As in SQLite, a `?` after `?3` is the 4th value. |
+| `?2`, `$2` | The array's 2nd value. |
+| `:name`, `@name`, `$name` | The object's `name` key (the key may include the sigil). |
+
+- **A value acts as the same literal written in the query**, typing
+  included. `1000` is a number, so `budget > ?` compares numerically even
+  though property values are stored as text; `"1000"` is the text `'1000'`.
+  `true`, `false` and `null` are SQL's.
+- **A list fills an `IN`:** `status IN (?)` with `[["active", "paused"]]`.
+  An empty list matches nothing. A list anywhere else is refused.
+- **A value never becomes SQL.** Text is placed in the parsed query as a
+  literal of hex digits (`CAST(X'…' AS TEXT)`, as `--explain` in the CLI
+  shows), so quotes, backslashes and comment markers in it stay text.
+- **Mistakes are refused with 400**: a placeholder with no value, a value no
+  placeholder uses, an array for `:name` or an object for `?`, an object
+  value, text with a NUL character.
+- `search` and `grep` take `params` for their `where` condition.
+
 #### `search`
 
 | Argument | Type | |
@@ -524,6 +559,7 @@ The full dialect is in [README.md, VaultDB SQL](../README.md#vaultdb-sql).
 | `where` | string | A VaultDB SQL condition on `documents`, such as `"folder = 'Projects' AND status = 'active'"`. |
 | `limit` | integer | Maximum notes. Default 10, at most 1000. |
 | `match` | `"all"` \| `"any"` | `all` (default): every group must match. `any`: notes matching more groups rank higher. |
+| `params` | array \| object | Values for placeholders in `where`, as in [`query`](#placeholders). |
 
 Every group must match, and `OR` joins only its neighbours: `a b OR c` means
 a AND (b OR c). Word forms, accents and English/Spanish stemming are handled
@@ -567,6 +603,7 @@ a close spelling that does match.
 | `where` | string | SQL condition on `documents`, as in `search`. |
 | `context` | integer | Lines before and after each match. Default 1, at most 5. |
 | `limit` | integer | Maximum matches. Default 50, at most 1000. |
+| `params` | array \| object | Values for placeholders in `where`, as in [`query`](#placeholders). |
 
 ```json
 {"hits": [{"path": "Projects/Beta.md", "heading": "", "line": 4, "line_start": 3, "line_end": 5,
@@ -808,6 +845,72 @@ the move with a 400 that lists each such link.
 `trash_path` is `null` for a permanent delete. Links to a deleted file are
 not changed. `linked_from` lists the notes whose links now point nowhere.
 
+### Several changes at once
+
+#### `batch`
+
+Applies several changes as one journaled transaction: every one, or none.
+Use it when changes belong together: an entry and the entries that refer to
+it, a reorganization, the same property fixed in many notes. A failure then
+never leaves half of them done.
+
+| Argument | Type | |
+|---|---|---|
+| **`steps`** | object[] | 1–1000 changes, in order. Each is the arguments of `update_properties`, `edit_body`, `create_note`, `replace_note` or `delete_note`, with `op` naming the operation. |
+
+```json
+{"steps": [
+  {"op": "update_properties", "path": "Items/Drill.md", "expected_revision": "blake3:e037…",
+   "set": {"location": "[[Case 2]]"}},
+  {"op": "edit_body", "path": "Places/Case 2.md", "expected_revision": "blake3:5932…",
+   "edits": [{"op": "append", "heading": "Contents", "text": "- [[Drill]]"}]},
+  {"op": "create_note", "path": "Items/Drill bits.md", "properties": {"location": "[[Case 2]]"}},
+  {"op": "delete_note", "path": "Items/Old drill.md"}]}
+```
+
+```json
+{"changed": true,
+ "steps": [{"op": "update_properties", "path": "Items/Drill.md", "changed": true},
+           {"op": "edit_body", "path": "Places/Case 2.md", "changed": true,
+            "edits": [{"line_start": 6, "line_end": 6}]},
+           {"op": "create_note", "path": "Items/Drill bits.md", "changed": true},
+           {"op": "delete_note", "path": "Items/Old drill.md", "changed": true}],
+ "files": [{"path": "Items/Drill.md", "revision": "blake3:e4d6…", "previous_revision": "blake3:e037…"},
+           {"path": "Places/Case 2.md", "revision": "blake3:578e…", "previous_revision": "blake3:5932…"},
+           {"path": "Items/Drill bits.md", "revision": "blake3:26bb…", "previous_revision": null},
+           {"path": "Items/Old drill.md", "revision": null, "previous_revision": "blake3:9a1c…",
+            "trash_path": ".trash/Items/Old drill.md"}],
+ "preserved_external_copies": [],
+ "warning": null}
+```
+
+- **In order.** A step sees a note as the earlier steps left it, so several
+  steps may change the same note. Body edits' line numbers and headings, and
+  the lines they report, refer to the note as the earlier steps left it.
+- **Revisions.** The first step that changes an existing note needs its
+  `expected_revision` (deletes, as in `delete_note`, may leave it out).
+  Later steps on the same note may leave it out; if they give one, it must be
+  the same: the revision you read, not one in between.
+- **All or nothing.** Every step is worked out under the vault lock before
+  anything is written. Then every file is written in one transaction that
+  checks each file's revision again. If a step cannot be made, or another
+  program changed one of the files, nothing changes. The error has the
+  failed step's status and kind (409 for a conflict) and names it: `step 3
+  ("Places/Case 2.md") failed, so nothing was changed: …`.
+- **Result.** `steps` has one entry per step; `changed` is false for a step
+  that left its note as it was. `files` has each file the batch touched,
+  once, in the order first touched, with its revision now (`null`: deleted)
+  and before (`null`: created). Hold on to the new revisions for later
+  changes. When no step changed anything, nothing is written and the
+  top-level `changed` is false.
+- **Not in a batch:** moves (`move_note` already changes every linking note
+  in one transaction), folders, and attachments' bytes. A batch can't create
+  a note at a path it deletes; replace that note instead.
+- **Cost** (release build, a real vault): 700 property changes took about
+  10 s. About 4.6 s was the transaction, mostly one fsync per file; the rest
+  was updating the index for the changed notes. Read your writes as with any
+  write: the index has them when the call returns.
+
 ### Attachments
 
 File bytes travel as base64 in `content_base64`. The standard and URL-safe
@@ -908,7 +1011,7 @@ class VaultError(Exception):
         self.status, self.kind = status, kind
 
 db = VaultDB("/path/to/vault")
-active = db.call("query", sql="SELECT path FROM documents WHERE status = 'active'")
+active = db.call("query", sql="SELECT path FROM documents WHERE status = ?", params=["active"])
 
 def close_project(path, attempts=3):
     for _ in range(attempts):
@@ -944,8 +1047,7 @@ large files over a connection that may break, use a tus client instead
   SELECT path, revision, modified FROM documents WHERE modified > '2026-12-14T21:00:00Z'
   ```
 
-  Or compare the revisions you hold. Queries take no bound parameters, so
-  quote values yourself.
+  Or compare the revisions you hold.
 - **One writer at a time.** Writes are serialized, and a write can wait up to
   10 s for the vault lock before returning 503.
 - **Large files are hashed.** The first request for a version of a file

@@ -852,3 +852,277 @@ fn attachments_are_replaced_at_a_known_revision_keeping_the_old_one() {
 fn rev_of_file(p: &Path) -> String {
     vaultdb_write::fsx::read_rev(p).unwrap().unwrap().1
 }
+
+/// Several changes as one transaction: every step, or none.
+#[test]
+fn batches_apply_every_step_or_none() {
+    use vaultdb_engine::Step;
+    let (t, mut v) = vault("batch");
+    let alpha = rev_of(&v, "Projects/Alpha.md");
+    let beta = rev_of(&v, "Projects/Beta.md");
+    let ana = rev_of(&v, "People/Ana.md");
+    let before = files(&t.0);
+    let props = |path: &str, expected: Option<&str>, ops: Vec<Op>| Step::Properties {
+        path: path.into(),
+        expected: expected.map(String::from),
+        ops,
+    };
+
+    // A step that cannot be made (the last one) leaves everything as it was.
+    let steps = vec![
+        props(
+            "Projects/Alpha.md",
+            Some(&alpha),
+            vec![set("status", Value::Str("done".into()))],
+        ),
+        Step::Create {
+            path: "Projects/Delta.md".into(),
+            content: "# Delta\n".into(),
+        },
+        Step::Body {
+            path: "People/Ana.md".into(),
+            expected: Some(ana.clone()),
+            edits: vec![BodyEdit::SetTask {
+                text: Some("no such task".into()),
+                line: None,
+                done: true,
+            }],
+        },
+    ];
+    let e = v.batch(&steps).unwrap_err();
+    assert!(matches!(&e, Error::Step { index: 2, .. }), "{e}");
+    assert!(e.to_string().contains("step 3 (\"People/Ana.md\")"), "{e}");
+    assert_eq!(files(&t.0), before);
+    assert_eq!(rev_of(&v, "Projects/Alpha.md"), alpha);
+
+    // A stale revision anywhere: a conflict naming the step, nothing written.
+    let mut stale = steps.clone();
+    stale[2] = props(
+        "Projects/Beta.md",
+        Some(&alpha),
+        vec![set("x", Value::Str("1".into()))],
+    );
+    let e = v.batch(&stale).unwrap_err();
+    match &e {
+        Error::Step {
+            index: 2, source, ..
+        } => assert!(matches!(**source, Error::Conflict { .. })),
+        _ => panic!("{e}"),
+    }
+    assert_eq!(files(&t.0), before);
+
+    // All steps: in order, each seeing what the earlier ones did.
+    let steps = vec![
+        props(
+            "Projects/Alpha.md",
+            Some(&alpha),
+            vec![set("status", Value::Str("done".into()))],
+        ),
+        // Later steps on the same note need no revision (or the same one).
+        props(
+            "Projects/Alpha.md",
+            None,
+            vec![set("owner", Value::Str("Ana".into()))],
+        ),
+        Step::Body {
+            path: "Projects/Alpha.md".into(),
+            expected: Some(alpha.clone()),
+            edits: vec![BodyEdit::Append {
+                target: Some(Target {
+                    heading: Some("Risks".into()),
+                    line: None,
+                }),
+                text: "- [ ] closed by the batch".into(),
+            }],
+        },
+        Step::Create {
+            path: "Projects/New/Delta.md".into(),
+            content: "# Delta\n".into(),
+        },
+        props(
+            "Projects/New/Delta.md",
+            None,
+            vec![set("type", Value::Str("project".into()))],
+        ),
+        Step::Delete {
+            path: "Projects/Beta.md".into(),
+            expected: Some(beta.clone()),
+            permanent: false,
+        },
+        Step::Replace {
+            path: "People/Ana.md".into(),
+            expected: Some(ana.clone()),
+            content: "Ana.\n".into(),
+        },
+        // Already so: no change.
+        props(
+            "Projects/Alpha.md",
+            None,
+            vec![set("status", Value::Str("done".into()))],
+        ),
+    ];
+    let b = v.batch(&steps).unwrap();
+    assert!(b.changed);
+    let changed: Vec<bool> = b.steps.iter().map(|s| s.changed).collect();
+    assert_eq!(changed, [true, true, true, true, true, true, true, false]);
+    assert!(b.steps[2].body.is_some());
+    let paths: Vec<&str> = b.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "Projects/Alpha.md",
+            "Projects/New/Delta.md",
+            "Projects/Beta.md",
+            "People/Ana.md"
+        ]
+    );
+    let doc = v.read("Projects/Alpha.md").unwrap();
+    assert_eq!(doc.props["status"], "done");
+    assert_eq!(doc.props["owner"], "Ana");
+    assert!(
+        doc.content
+            .contains("- [ ] budget review #finance\n- [ ] closed by the batch")
+    );
+    assert_eq!(b.files[0].revision.as_deref(), Some(doc.revision.as_str()));
+    assert_eq!(b.files[0].previous.as_deref(), Some(alpha.as_str()));
+    assert_eq!(
+        read(&t, "Projects/New/Delta.md"),
+        "---\ntype: project\n---\n# Delta\n"
+    );
+    assert_eq!(b.files[1].previous, None);
+    assert_eq!(b.files[2].revision, None);
+    assert_eq!(b.files[2].trash.as_deref(), Some(".trash/Projects/Beta.md"));
+    assert!(t.0.join(".trash/Projects/Beta.md").exists());
+    assert!(!t.0.join("Projects/Beta.md").exists());
+    assert_eq!(read(&t, "People/Ana.md"), "Ana.\n");
+    // The index has it all at once.
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT path FROM documents WHERE owner = 'Ana' OR path LIKE 'Projects/New/%' ORDER BY path"
+        ),
+        json!([["Projects/Alpha.md"], ["Projects/New/Delta.md"]])
+    );
+
+    // Nothing to change: nothing written.
+    let now = rev_of(&v, "Projects/Alpha.md");
+    let b = v
+        .batch(&[props(
+            "Projects/Alpha.md",
+            Some(&now),
+            vec![set("status", Value::Str("done".into()))],
+        )])
+        .unwrap();
+    assert!(!b.changed);
+    assert_eq!(b.files[0].revision.as_deref(), Some(now.as_str()));
+
+    // Refused, with the step named.
+    let delta = rev_of(&v, "Projects/New/Delta.md");
+    let refused: Vec<(Vec<Step>, &str)> = vec![
+        (vec![], "at least one step"),
+        (
+            vec![props(
+                "Projects/Alpha.md",
+                None,
+                vec![set("a", Value::Str("b".into()))],
+            )],
+            "needs expected_revision",
+        ),
+        (
+            vec![
+                props(
+                    "Projects/Alpha.md",
+                    Some(&now),
+                    vec![set("a", Value::Str("b".into()))],
+                ),
+                props(
+                    "Projects/Alpha.md",
+                    Some(&delta),
+                    vec![set("a", Value::Str("c".into()))],
+                ),
+            ],
+            "step 2",
+        ),
+        (
+            vec![Step::Create {
+                path: "Projects/Alpha.md".into(),
+                content: String::new(),
+            }],
+            "already exists",
+        ),
+        (
+            vec![
+                Step::Delete {
+                    path: "Projects/Alpha.md".into(),
+                    expected: None,
+                    permanent: true,
+                },
+                props(
+                    "Projects/Alpha.md",
+                    None,
+                    vec![set("a", Value::Str("b".into()))],
+                ),
+            ],
+            "deleted by an earlier step",
+        ),
+        (
+            vec![
+                Step::Delete {
+                    path: "Projects/Alpha.md".into(),
+                    expected: None,
+                    permanent: true,
+                },
+                Step::Create {
+                    path: "Projects/Alpha.md".into(),
+                    content: String::new(),
+                },
+            ],
+            "cannot create a note where it deletes one",
+        ),
+        (
+            vec![Step::Delete {
+                path: "Projects".into(),
+                expected: None,
+                permanent: false,
+            }],
+            "is a folder",
+        ),
+        (
+            vec![Step::Delete {
+                path: "Nope.md".into(),
+                expected: None,
+                permanent: false,
+            }],
+            "no such file",
+        ),
+        (
+            vec![Step::Create {
+                path: ".vaultdb/x.md".into(),
+                content: String::new(),
+            }],
+            "not part of the vault",
+        ),
+        (
+            vec![props("assets/diagram.svg", Some(&now), vec![])],
+            "invalid path",
+        ),
+    ];
+    let before = files(&t.0);
+    for (steps, why) in refused {
+        let e = v.batch(&steps).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert_eq!(files(&t.0), before);
+
+    // Deleting an attachment for good (hashed as a stream, never read whole).
+    let svg = rev_of_file(&t.0.join("assets/diagram.svg"));
+    let b = v
+        .batch(&[Step::Delete {
+            path: "assets/diagram.svg".into(),
+            expected: Some(svg),
+            permanent: true,
+        }])
+        .unwrap();
+    assert_eq!(b.files[0].trash, None);
+    assert!(!t.0.join("assets/diagram.svg").exists());
+}

@@ -26,6 +26,7 @@
 //! The output uses only `->`/`->>`, which SQLite and DuckDB both support, so the
 //! rewritten SQL is the same for both engines.
 
+use super::params::Params;
 use sqlparser::ast::{
     BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, InTarget,
     OrderByExpr, OrderByKind, Query, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
@@ -334,6 +335,12 @@ fn func_args(f: &mut sqlparser::ast::Function) -> Vec<&mut Expr> {
 
 /// Rewrite one VaultDB SQL query into engine SQL.
 pub fn rewrite(sql: &str) -> Result<String, String> {
+    rewrite_with(sql, &Params::None)
+}
+
+/// Rewrite one VaultDB SQL query, with values for its placeholders (see
+/// [`super::params`]): they become literals before any other pass.
+pub fn rewrite_with(sql: &str, params: &Params) -> Result<String, String> {
     let mut stmts = Parser::parse_sql(&GenericDialect, sql).map_err(|e| e.to_string())?;
     if stmts.len() != 1 {
         return Err("exactly one statement expected".into());
@@ -362,6 +369,8 @@ pub fn rewrite(sql: &str) -> Result<String, String> {
                 .collect()
         })
         .unwrap_or_default();
+    // After the names above, so a selected `?` keeps its name.
+    super::params::bind(&mut stmts[0], params)?;
     let mut scope = Scope::default();
     if let ControlFlow::Break(e) = stmts.visit(&mut scope) {
         return Err(e);

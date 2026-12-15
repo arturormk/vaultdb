@@ -16,9 +16,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value as Json, json};
 use vaultdb_engine::{
     BodyEdit, BodyReport, Error as EngineError, GrepOptions, Match, MoveOptions, Op, Options,
-    Value, Vault, Written,
+    Params, Value, Vault, Written,
 };
-use vaultdb_server::ops::{AttachOut, BodyEditArg, DeleteOut, MoveOut, ReplaceFileOut};
+use vaultdb_server::ops::{AttachOut, BatchArgs, BodyEditArg, DeleteOut, MoveOut, ReplaceFileOut};
 
 #[derive(Parser)]
 #[command(
@@ -80,6 +80,10 @@ enum Cmd {
         /// Print the SQL the query is rewritten to instead of running it.
         #[arg(long)]
         explain: bool,
+        /// Values for the placeholders (`?`, `:name`) as JSON: an array, or
+        /// an object, e.g. '[1000, "active"]'. They are never part of the SQL text.
+        #[arg(long, value_name = "JSON")]
+        params: Option<String>,
     },
     /// Full-text search: words, "phrases", a OR b, -exclude, prefix*.
     Search {
@@ -92,6 +96,10 @@ enum Cmd {
         /// Match notes with any of the words, instead of every group.
         #[arg(long)]
         any: bool,
+        /// Values for the placeholders (`?`, `:name`) as JSON: an array, or
+        /// an object, e.g. '[1000, "active"]'. They are never part of the SQL text.
+        #[arg(long, value_name = "JSON")]
+        params: Option<String>,
     },
     /// Find lines containing a substring (or matching --regex) in the vault's
     /// notes. For words, prefer `search`.
@@ -111,6 +119,10 @@ enum Cmd {
         context: usize,
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Values for the placeholders (`?`, `:name`) as JSON: an array, or
+        /// an object, e.g. '[1000, "active"]'. They are never part of the SQL text.
+        #[arg(long, value_name = "JSON")]
+        params: Option<String>,
     },
     /// Serve the vault over MCP (stdio, or streamable HTTP at /mcp) and a JSON
     /// API (/api), keeping the index current as files change.
@@ -242,6 +254,11 @@ enum Cmd {
         #[command(flatten)]
         expect: Expect,
     },
+    /// Make several changes as one transaction: all of them, or none.
+    /// STEPS is JSON: a list of steps (or `{"steps": [...]}`), each the
+    /// arguments of update_properties, edit_body, create_note, replace_note
+    /// or delete_note plus "op" naming it. Default: standard input.
+    Batch { steps: Option<String> },
     /// Delete a file or folder into the vault's `.trash/` folder (a file
     /// also for good, with --permanent).
     Rm {
@@ -297,6 +314,14 @@ struct Expect {
     expect: Option<String>,
 }
 
+/// `--params`: a JSON array or object of placeholder values.
+fn params(text: Option<&str>) -> Result<Params, String> {
+    let j = text
+        .map(|t| serde_json::from_str::<Json>(t).map_err(|e| format!("--params is not JSON: {e}")))
+        .transpose()?;
+    Params::from_json(j)
+}
+
 fn value(text: &str, args: &ValueArgs) -> Result<Value, String> {
     if !args.string
         && let Ok(j) = serde_json::from_str::<Json>(text)
@@ -330,6 +355,10 @@ fn main() -> ExitCode {
             let msg: Vec<String> = e.to_string().lines().map(safe).collect();
             eprintln!("vaultdb: {}", msg.join("\n  "));
             let conflict = e.downcast_ref::<EngineError>().is_some_and(|e| {
+                let e = match e {
+                    EngineError::Step { source, .. } => source.as_ref(),
+                    e => e,
+                };
                 matches!(
                     e,
                     EngineError::Conflict { .. }
@@ -447,12 +476,14 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             sql,
             limit,
             explain,
+            params: p,
         } => {
+            let p = params(p.as_deref())?;
             if explain {
-                writeln!(out, "{}", vault.index().rewrite(&sql)?)?;
+                writeln!(out, "{}", vault.index().rewrite(&sql, &p)?)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let r = vault.query(&sql, limit)?;
+            let r = vault.query_with(&sql, &p, limit)?;
             if cli.format == Format::Json {
                 let rows: Vec<Json> = r
                     .rows
@@ -487,9 +518,11 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             r#where,
             limit,
             any,
+            params: p,
         } => {
             let mode = if any { Match::Any } else { Match::All };
-            let r = vault.search(&query, r#where.as_deref(), limit, mode)?;
+            let p = params(p.as_deref())?;
+            let r = vault.search_with(&query, r#where.as_deref(), &p, limit, mode)?;
             let explanation = r.explanation();
             if cli.format == Format::Json {
                 let hits: Vec<Json> = r
@@ -562,12 +595,15 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             r#where,
             context,
             limit,
+            params: p,
         } => {
+            let p = params(p.as_deref())?;
             let r = vault.grep(&GrepOptions {
                 pattern: &pattern,
                 regex,
                 case_sensitive,
                 filter: r#where.as_deref(),
+                params: Some(&p),
                 context,
                 limit,
             })?;
@@ -904,6 +940,53 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
                     for x in &m.other_mentions {
                         writeln!(out, "  {}:{}: {}", safe(&x.path), x.line, safe(&x.text))?;
                     }
+                }
+            }
+        }
+        Cmd::Batch { steps } => {
+            let text = match steps {
+                Some(t) => t,
+                None => read_stdin()?,
+            };
+            let j: Json =
+                serde_json::from_str(&text).map_err(|e| format!("steps are not JSON: {e}"))?;
+            let args = match j {
+                Json::Array(_) => json!({ "steps": j }),
+                other => other,
+            };
+            let args: BatchArgs =
+                serde_json::from_value(args).map_err(|e| format!("invalid steps: {e}"))?;
+            let b = match vaultdb_server::ops::batch(&mut vault, args) {
+                Ok(b) => b,
+                Err(f) => {
+                    eprintln!("vaultdb: {}", safe(&f.message));
+                    let conflict = f.kind == vaultdb_server::ops::Kind::Conflict;
+                    return Ok(ExitCode::from(if conflict { 3 } else { 2 }));
+                }
+            };
+            if let Some(w) = &b.warning {
+                eprintln!("warning: {}", safe(w));
+            }
+            for p in &b.preserved_external_copies {
+                eprintln!(
+                    "warning: another program wrote during the change; its version is in {}",
+                    safe(p)
+                );
+            }
+            if cli.format == Format::Json {
+                writeln!(out, "{}", serde_json::to_string(&b)?)?;
+            } else if !b.changed {
+                writeln!(out, "nothing changed")?;
+            } else {
+                for f in &b.files {
+                    let what = match (&f.previous_revision, &f.revision, &f.trash_path) {
+                        (_, None, Some(t)) => format!("moved to {}", safe(t)),
+                        (_, None, None) => "deleted".to_string(),
+                        (None, Some(r), _) => format!("created {r}"),
+                        (Some(a), Some(b), _) if a == b => "unchanged".to_string(),
+                        (Some(_), Some(r), _) => format!("now {r}"),
+                    };
+                    writeln!(out, "{}: {what}", safe(&f.path))?;
                 }
             }
         }

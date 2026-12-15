@@ -9,6 +9,7 @@
 //!   write that did not happen is never reported as done (C14).
 
 mod attach;
+mod batch;
 mod grep;
 mod media;
 mod relocate;
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant};
 pub use attach::{
     Attached, Embed, FileInfo, MAX_ATTACHMENT, MAX_UPLOAD, Replaced, Staged, check_type,
 };
+pub use batch::{Batched, FileDone, MAX_STEPS, Step, StepDone};
 pub use grep::{GrepHit, GrepOptions, GrepResult};
 pub use media::{FileBytes, FileRef, IMAGE_SIZES, OpenFile, ScaledImage, image_size, mime_type};
 pub use relocate::{Deleted, Mention, MoveOptions, Moved, NoteLinks, TRASH};
@@ -29,7 +31,7 @@ use vaultdb_index::{Index, Info, QueryResult, SyncReport};
 use vaultdb_write::{Outcome, VaultLock};
 
 pub use vaultdb_core::body::{BodyEdit, LineRange, Target};
-pub use vaultdb_index::{Group, Hit, Match, Options, SearchResult};
+pub use vaultdb_index::{Group, Hit, Match, Options, Params, SearchResult};
 pub use vaultdb_write::{Op, Value, yaml_value};
 
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +90,14 @@ pub enum Error {
     Refused(String),
     #[error("busy: {0}")]
     Busy(String),
+    /// A step of a batch failed, so nothing was changed.
+    #[error("step {} ({path:?}) failed, so nothing was changed: {source}", index + 1)]
+    Step {
+        /// 0-based.
+        index: usize,
+        path: String,
+        source: Box<Error>,
+    },
     #[error("{path}: {source}")]
     Io {
         path: String,
@@ -216,6 +226,12 @@ impl Vault {
         Ok(self.index.query(sql, limit)?)
     }
 
+    /// A query with values for its placeholders (`?`, `:name`), kept apart
+    /// from the SQL text.
+    pub fn query_with(&self, sql: &str, params: &Params, limit: usize) -> Result<QueryResult> {
+        Ok(self.index.query_with(sql, params, limit)?)
+    }
+
     pub fn search(
         &self,
         query: &str,
@@ -224,6 +240,18 @@ impl Vault {
         mode: Match,
     ) -> Result<SearchResult> {
         Ok(self.index.search(query, filter, limit, mode)?)
+    }
+
+    /// [`Vault::search`] with values for the placeholders of `filter`.
+    pub fn search_with(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        params: &Params,
+        limit: usize,
+        mode: Match,
+    ) -> Result<SearchResult> {
+        Ok(self.index.search_with(query, filter, params, limit, mode)?)
     }
 
     pub fn overview(&self, max_properties: usize) -> Result<vaultdb_index::Overview> {
@@ -242,7 +270,15 @@ impl Vault {
             Some(f) => format!("SELECT path FROM documents WHERE {f} ORDER BY path"),
             None => "SELECT path FROM documents ORDER BY path".to_string(),
         };
-        let paths = self.index.query(&sql, usize::MAX)?;
+        let none = Params::None;
+        let params = o.params.unwrap_or(&none);
+        if o.filter.is_none() && !params.is_empty() {
+            return Err(vaultdb_index::Error::Query(
+                "params were given, but there is no `where` condition to use them".into(),
+            )
+            .into());
+        }
+        let paths = self.index.query_with(&sql, params, usize::MAX)?;
         let mut r = GrepResult::default();
         for row in &paths.rows {
             let Some(rel) = row.first().and_then(Json::as_str) else {

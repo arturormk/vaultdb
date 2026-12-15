@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use vaultdb_engine::{
     Attached, BodyEdit, Deleted, Embed, Error, FileRef, GrepOptions, Match, MoveOptions, Moved, Op,
-    Replaced, ScaledImage, Target, Vault, Written, yaml_value,
+    Params, Replaced, ScaledImage, Step, Target, Vault, Written, yaml_value,
 };
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
@@ -36,29 +36,36 @@ fn bad(message: impl Into<String>) -> Failure {
     }
 }
 
+fn kind_of(e: &Error) -> Kind {
+    match e {
+        Error::Step { source, .. } => kind_of(source),
+        Error::InvalidPath(_)
+        | Error::OutsideVault(_)
+        | Error::Protected(_)
+        | Error::NotText(_)
+        | Error::BadPattern(_)
+        | Error::Edit { .. }
+        | Error::AlreadyExists(_) => Kind::BadRequest,
+        Error::NotFound(_) => Kind::NotFound,
+        Error::LinksNotUpdated { .. } | Error::Refused(_) => Kind::BadRequest,
+        Error::Conflict { .. } | Error::Changed { .. } | Error::Interrupted(_) => Kind::Conflict,
+        Error::Busy(_) => Kind::Busy,
+        Error::Index(vaultdb_index::Error::Query(_) | vaultdb_index::Error::Search(_)) => {
+            Kind::BadRequest
+        }
+        Error::Io { .. } | Error::Index(_) => Kind::Internal,
+    }
+}
+
 impl From<Error> for Failure {
     fn from(e: Error) -> Self {
-        let kind = match &e {
-            Error::InvalidPath(_)
-            | Error::OutsideVault(_)
-            | Error::Protected(_)
-            | Error::NotText(_)
-            | Error::BadPattern(_)
-            | Error::Edit { .. }
-            | Error::AlreadyExists(_) => Kind::BadRequest,
-            Error::NotFound(_) => Kind::NotFound,
-            Error::LinksNotUpdated { .. } | Error::Refused(_) => Kind::BadRequest,
-            Error::Conflict { .. } | Error::Changed { .. } | Error::Interrupted(_) => {
-                Kind::Conflict
-            }
-            Error::Busy(_) => Kind::Busy,
-            Error::Index(vaultdb_index::Error::Query(_) | vaultdb_index::Error::Search(_)) => {
-                Kind::BadRequest
-            }
-            Error::Io { .. } | Error::Index(_) => Kind::Internal,
-        };
+        let kind = kind_of(&e);
         let mut message = e.to_string();
-        if matches!(e, Error::Conflict { .. }) {
+        let inner = match &e {
+            Error::Step { source, .. } => source.as_ref(),
+            e => e,
+        };
+        if matches!(inner, Error::Conflict { .. }) {
             message.push_str(
                 ". Read the note again, check what changed, and retry with its current revision.",
             );
@@ -146,6 +153,11 @@ pub struct QueryArgs {
     pub sql: String,
     /// Maximum rows (default 100, at most 1000).
     pub limit: Option<i64>,
+    /// Values for the placeholders in `sql`: an array for `?` (in order),
+    /// or an object for `:name`. A value acts as the same literal written in
+    /// the query (1000 is a number, "1000" text); a list fits `x IN (?)`.
+    /// Use them for every value that comes from outside, instead of quoting.
+    pub params: Option<Json>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -157,8 +169,12 @@ pub struct QueryOut {
     pub truncated: bool,
 }
 
+fn params(p: Option<Json>) -> Res<Params> {
+    Params::from_json(p).map_err(bad)
+}
+
 pub fn query(v: &mut Vault, a: QueryArgs) -> Res<QueryOut> {
-    let r = v.query(&a.sql, limit(a.limit, 100))?;
+    let r = v.query_with(&a.sql, &params(a.params)?, limit(a.limit, 100))?;
     Ok(QueryOut {
         columns: r.columns,
         rows: r.rows,
@@ -182,6 +198,11 @@ pub struct SearchArgs {
     /// words or phrases, those matching more ranked higher.
     #[serde(rename = "match")]
     pub mode: Option<MatchMode>,
+    /// Values for the placeholders in `where`: an array for `?` (in order),
+    /// or an object for `:name`. A value acts as the same literal written in
+    /// the query (1000 is a number, "1000" text); a list fits `x IN (?)`.
+    /// Use them for every value that comes from outside, instead of quoting.
+    pub params: Option<Json>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -247,7 +268,13 @@ pub fn search(v: &mut Vault, a: SearchArgs) -> Res<SearchOut> {
         Some(MatchMode::Any) => Match::Any,
         _ => Match::All,
     };
-    let r = v.search(&a.query, a.condition.as_deref(), limit(a.limit, 10), mode)?;
+    let r = v.search_with(
+        &a.query,
+        a.condition.as_deref(),
+        &params(a.params)?,
+        limit(a.limit, 10),
+        mode,
+    )?;
     Ok(SearchOut {
         explanation: r.explanation(),
         partial: r.partial,
@@ -461,6 +488,11 @@ pub struct GrepArgs {
     pub context: Option<i64>,
     /// Maximum matches returned (default 50, at most 1000).
     pub limit: Option<i64>,
+    /// Values for the placeholders in `where`: an array for `?` (in order),
+    /// or an object for `:name`. A value acts as the same literal written in
+    /// the query (1000 is a number, "1000" text); a list fits `x IN (?)`.
+    /// Use them for every value that comes from outside, instead of quoting.
+    pub params: Option<Json>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -513,11 +545,13 @@ fn grep_hint(a: &GrepArgs) -> Option<String> {
 
 pub fn grep(v: &mut Vault, a: GrepArgs) -> Res<GrepOut> {
     let hint = grep_hint(&a);
+    let p = params(a.params)?;
     let r = v.grep(&GrepOptions {
         pattern: &a.pattern,
         regex: a.regex.unwrap_or(false),
         case_sensitive: a.case_sensitive.unwrap_or(false),
         filter: a.condition.as_deref(),
+        params: Some(&p),
         context: a.context.unwrap_or(1).clamp(0, 5) as usize,
         limit: limit(a.limit, 50),
     })?;
@@ -628,12 +662,7 @@ pub struct CreateArgs {
 }
 
 pub fn create_note(v: &mut Vault, a: CreateArgs) -> Res<WrittenOut> {
-    let mut content = a.body.unwrap_or_default();
-    if let Some(p) = &a.properties
-        && !p.is_empty()
-    {
-        content = vaultdb_write::edit_all(&content, &values(p)?).map_err(|e| bad(e.to_string()))?;
-    }
+    let content = new_note(a.properties.as_ref(), a.body)?;
     Ok(v.create(&a.path, &content)?.into())
 }
 
@@ -953,6 +982,264 @@ impl From<Deleted> for DeleteOut {
     }
 }
 
+// ---------------------------------------------------------------- batch
+
+/// One change of a batch: the arguments of the operation it names.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepArg {
+    /// As update_properties.
+    UpdateProperties {
+        path: String,
+        /// Required on the first step that changes a note; later steps on
+        /// the same note may leave it out (if given, it is the same one).
+        expected_revision: Option<String>,
+        set: Option<Map<String, Json>>,
+        remove: Option<Vec<String>>,
+    },
+    /// As edit_body. Line numbers and headings refer to the note as the
+    /// earlier steps of the batch left it.
+    EditBody {
+        path: String,
+        expected_revision: Option<String>,
+        edits: Vec<BodyEditArg>,
+    },
+    /// As create_note.
+    CreateNote {
+        path: String,
+        properties: Option<Map<String, Json>>,
+        body: Option<String>,
+    },
+    /// As replace_note.
+    ReplaceNote {
+        path: String,
+        expected_revision: Option<String>,
+        content: String,
+    },
+    /// As delete_note, for files (notes and attachments), not folders.
+    DeleteNote {
+        path: String,
+        expected_revision: Option<String>,
+        permanent: Option<bool>,
+    },
+}
+
+/// The content create_note writes.
+fn new_note(properties: Option<&Map<String, Json>>, body: Option<String>) -> Res<String> {
+    let mut content = body.unwrap_or_default();
+    if let Some(p) = properties
+        && !p.is_empty()
+    {
+        content = vaultdb_write::edit_all(&content, &values(p)?).map_err(|e| bad(e.to_string()))?;
+    }
+    Ok(content)
+}
+
+impl StepArg {
+    pub fn path(&self) -> &str {
+        match self {
+            StepArg::UpdateProperties { path, .. }
+            | StepArg::EditBody { path, .. }
+            | StepArg::CreateNote { path, .. }
+            | StepArg::ReplaceNote { path, .. }
+            | StepArg::DeleteNote { path, .. } => path,
+        }
+    }
+
+    fn into_step(self) -> Res<Step> {
+        Ok(match self {
+            StepArg::UpdateProperties {
+                path,
+                expected_revision,
+                set,
+                remove,
+            } => {
+                let mut ops = set.as_ref().map(values).transpose()?.unwrap_or_default();
+                ops.extend(
+                    remove
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|key| Op::Remove { key }),
+                );
+                Step::Properties {
+                    path,
+                    expected: expected_revision,
+                    ops,
+                }
+            }
+            StepArg::EditBody {
+                path,
+                expected_revision,
+                edits,
+            } => Step::Body {
+                path,
+                expected: expected_revision,
+                edits: edits
+                    .into_iter()
+                    .map(BodyEditArg::into_edit)
+                    .collect::<Res<_>>()?,
+            },
+            StepArg::CreateNote {
+                path,
+                properties,
+                body,
+            } => Step::Create {
+                content: new_note(properties.as_ref(), body)?,
+                path,
+            },
+            StepArg::ReplaceNote {
+                path,
+                expected_revision,
+                content,
+            } => Step::Replace {
+                path,
+                expected: expected_revision,
+                content,
+            },
+            StepArg::DeleteNote {
+                path,
+                expected_revision,
+                permanent,
+            } => Step::Delete {
+                path,
+                expected: expected_revision,
+                permanent: permanent.unwrap_or(false),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BatchArgs {
+    /// The changes, in order (at most 1000). They are applied together as
+    /// one transaction: if any cannot be made, or a note changed since it
+    /// was read, nothing is changed.
+    pub steps: Vec<StepArg>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepOut {
+    pub op: String,
+    pub path: String,
+    /// False when the step left the note as it was.
+    pub changed: bool,
+    /// For edit_body: where each edit landed, in the note as this step left it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<EditedLines>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BatchFileOut {
+    pub path: String,
+    /// Its revision now (null: deleted). Use it for the next change.
+    pub revision: Option<String>,
+    /// Its revision before the batch (null: created by it).
+    pub previous_revision: Option<String>,
+    /// Where a deleted file went (absent: not deleted, or deleted for good).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trash_path: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BatchOut {
+    /// False when no step changed anything, so nothing was written.
+    pub changed: bool,
+    /// One per step, in order.
+    pub steps: Vec<StepOut>,
+    /// Every file the batch touched, once, as it is now.
+    pub files: Vec<BatchFileOut>,
+    /// Other programs wrote to some of these files during the batch; their
+    /// versions are kept in these files. Tell the user.
+    pub preserved_external_copies: Vec<String>,
+    pub warning: Option<String>,
+}
+
+const STEP_OPS: [&str; 5] = [
+    "update_properties",
+    "edit_body",
+    "create_note",
+    "replace_note",
+    "delete_note",
+];
+
+pub fn batch(v: &mut Vault, a: BatchArgs) -> Res<BatchOut> {
+    let names: Vec<&str> = a
+        .steps
+        .iter()
+        .map(|s| match s {
+            StepArg::UpdateProperties { .. } => STEP_OPS[0],
+            StepArg::EditBody { .. } => STEP_OPS[1],
+            StepArg::CreateNote { .. } => STEP_OPS[2],
+            StepArg::ReplaceNote { .. } => STEP_OPS[3],
+            StepArg::DeleteNote { .. } => STEP_OPS[4],
+        })
+        .collect();
+    let steps = a
+        .steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            s.into_step().map_err(|f| Failure {
+                kind: f.kind,
+                message: format!(
+                    "step {} failed, so nothing was changed: {}",
+                    i + 1,
+                    f.message
+                ),
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+    let b = v.batch(&steps)?;
+    Ok(BatchOut {
+        changed: b.changed,
+        steps: b
+            .steps
+            .into_iter()
+            .zip(names)
+            .map(|(s, op)| {
+                let (edits, hints) = match s.body {
+                    Some(r) => (
+                        Some(
+                            r.ranges
+                                .into_iter()
+                                .map(|r| EditedLines {
+                                    line_start: r.line_start as i64,
+                                    line_end: r.line_end as i64,
+                                })
+                                .collect(),
+                        ),
+                        r.hints,
+                    ),
+                    None => (None, Vec::new()),
+                };
+                StepOut {
+                    op: op.to_string(),
+                    path: s.path,
+                    changed: s.changed,
+                    edits,
+                    hints,
+                }
+            })
+            .collect(),
+        files: b
+            .files
+            .into_iter()
+            .map(|f| BatchFileOut {
+                path: f.path,
+                revision: f.revision,
+                previous_revision: f.previous,
+                trash_path: f.trash,
+            })
+            .collect(),
+        preserved_external_copies: b.preserved,
+        warning: b
+            .index_warning
+            .map(|e| format!("written, but the index was not refreshed: {e}")),
+    })
+}
+
 // ---------------------------------------------------------------- attachments
 
 /// Decode base64 leniently: standard or URL-safe alphabet, padding optional,
@@ -1268,6 +1555,7 @@ pub fn dispatch(v: &mut Vault, op: &str, args: Json) -> Res<Json> {
         "replace_note" => run(v, args, replace_note),
         "move_note" => run(v, args, move_note),
         "delete_note" => run(v, args, delete_note),
+        "batch" => run(v, args, batch),
         "attach_file" => run(v, args, attach_file),
         "replace_file" => run(v, args, replace_file),
         _ => Err(Failure {
@@ -1293,6 +1581,7 @@ pub const OPERATIONS: &[&str] = &[
     "replace_note",
     "move_note",
     "delete_note",
+    "batch",
     "attach_file",
     "replace_file",
 ];

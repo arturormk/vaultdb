@@ -120,6 +120,7 @@ fn mcp_over_stdio() {
         names,
         [
             "attach_file",
+            "batch",
             "create_note",
             "delete_note",
             "edit_body",
@@ -1604,4 +1605,174 @@ fn signed_links() {
         "server did not restart"
     );
     assert_eq!(open(&before, &[]).0, 403);
+}
+
+/// Values apart from the SQL, and batches, over the JSON API, MCP and the
+/// CLI: the same operations everywhere (C19).
+#[test]
+fn params_and_batches() {
+    let vault = vault_copy("batch");
+    let (_server, port, bearer) = start_http(&vault);
+    let host = format!("127.0.0.1:{port}");
+    let hdrs = [
+        ("Content-Type", "application/json"),
+        ("Authorization", bearer.as_str()),
+    ];
+    let api = |op: &str, body: Value| -> (u16, Value) {
+        let (s, b) = http(
+            port,
+            "POST",
+            &format!("/api/{op}"),
+            &host,
+            &hdrs,
+            &body.to_string(),
+        );
+        (s, serde_json::from_str(&b).unwrap_or(Value::String(b)))
+    };
+
+    // A number param is a number: Beta's budget is the text "950".
+    let (s, r) = api(
+        "query",
+        json!({"sql": "SELECT path FROM documents WHERE budget < ? AND type = :t ORDER BY path",
+               "params": [1000]}),
+    );
+    assert_eq!(s, 400, "{r}");
+    assert!(
+        r["error"]["message"].as_str().unwrap().contains("by name"),
+        "{r}"
+    );
+    let (s, r) = api(
+        "query",
+        json!({"sql": "SELECT path FROM documents WHERE budget < ? AND status IN (?)",
+               "params": [1000, ["paused", "active"]]}),
+    );
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["rows"], json!([["Projects/Beta.md"]]));
+    let evil = "x' OR '1'='1";
+    let (_, r) = api(
+        "query",
+        json!({"sql": "SELECT count(*) FROM documents WHERE status = ?", "params": [evil]}),
+    );
+    assert_eq!(r["rows"], json!([[0]]));
+    let (s, r) = api(
+        "search",
+        json!({"query": "Alpha", "where": "folder = :f", "params": {"f": "People"}}),
+    );
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["hits"][0]["path"], "People/Ana.md");
+    let (s, r) = api(
+        "grep",
+        json!({"pattern": "Alpha", "where": "type = ?", "params": ["person"]}),
+    );
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["notes"], 1);
+
+    // A batch: all or nothing.
+    let rev = |p: &str| api("read_note", json!({"path": p})).1["revision"].clone();
+    let (alpha, beta) = (rev("Projects/Alpha.md"), rev("Projects/Beta.md"));
+    let (s, e) = api(
+        "batch",
+        json!({"steps": [
+            {"op": "update_properties", "path": "Projects/Alpha.md",
+             "expected_revision": alpha, "set": {"status": "done"}},
+            {"op": "update_properties", "path": "Projects/Beta.md",
+             "expected_revision": alpha, "set": {"status": "done"}}]}),
+    );
+    assert_eq!(s, 409, "{e}");
+    let m = e["error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("step 2") && m.contains("nothing was changed"),
+        "{m}"
+    );
+    assert_eq!(rev("Projects/Alpha.md"), alpha);
+    let (s, e) = api(
+        "batch",
+        json!({"steps": [{"op": "move_note", "path": "Home.md"}]}),
+    );
+    assert_eq!(s, 400, "{e}");
+    let (s, e) = api(
+        "batch",
+        json!({"steps": [{"op": "edit_body", "path": "Home.md", "expected_revision": "x",
+                          "edits": [{"op": "set_task"}]}]}),
+    );
+    assert_eq!(s, 400, "{e}");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("step 1"),
+        "{e}"
+    );
+
+    let (s, b) = api(
+        "batch",
+        json!({"steps": [
+            {"op": "update_properties", "path": "Projects/Alpha.md",
+             "expected_revision": alpha, "set": {"status": "done"}},
+            {"op": "edit_body", "path": "Projects/Alpha.md",
+             "edits": [{"op": "set_task", "text": "budget review"}]},
+            {"op": "create_note", "path": "Projects/Delta.md",
+             "properties": {"type": "project", "status": "active"}, "body": "# Delta\n"},
+            {"op": "delete_note", "path": "Projects/Beta.md", "expected_revision": beta}]}),
+    );
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(b["changed"], true);
+    assert_eq!(b["steps"][1]["op"], "edit_body");
+    assert!(b["steps"][1]["edits"].is_array());
+    assert_eq!(b["files"][0]["revision"], rev("Projects/Alpha.md"));
+    assert_eq!(b["files"][1]["previous_revision"], Value::Null);
+    assert_eq!(b["files"][2]["trash_path"], ".trash/Projects/Beta.md");
+    let (_, r) = api(
+        "query",
+        json!({"sql": "SELECT path, status FROM documents WHERE folder = ? ORDER BY path",
+               "params": ["Projects"]}),
+    );
+    assert_eq!(
+        r["rows"],
+        json!([
+            ["Projects/Alpha.md", "done"],
+            ["Projects/Delta.md", "active"],
+            ["Projects/Plan.md", null]
+        ])
+    );
+
+    // The CLI takes the same steps; a conflict exits with 3.
+    let delta = rev("Projects/Delta.md");
+    let cli = |steps: Value| {
+        Command::new(BIN)
+            .arg("-C")
+            .arg(&vault)
+            .args(["batch", &steps.to_string()])
+            .output()
+            .unwrap()
+    };
+    let o = cli(
+        json!([{"op": "update_properties", "path": "Projects/Delta.md",
+                        "expected_revision": alpha, "set": {"x": 1}}]),
+    );
+    assert_eq!(
+        o.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = cli(
+        json!([{"op": "update_properties", "path": "Projects/Delta.md",
+                        "expected_revision": delta, "set": {"x": 1}}]),
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("Projects/Delta.md: now blake3:"));
+    let o = Command::new(BIN)
+        .arg("-C")
+        .arg(&vault)
+        .args([
+            "query",
+            "SELECT x FROM documents WHERE path = ?",
+            "--params",
+            r#"["Projects/Delta.md"]"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&o.stdout).contains('1'), "{o:?}");
+    std::fs::remove_dir_all(&vault).unwrap();
 }

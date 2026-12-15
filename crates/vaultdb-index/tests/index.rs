@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
-use vaultdb_index::{Index, Match, Options};
+use vaultdb_index::{Index, Match, Options, Params};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -806,4 +806,212 @@ fn search_suggests_other_ways_to_write_missing_words() {
             .suggestions
             .is_empty()
     );
+}
+
+/// Rows of a query with placeholder values.
+fn qp(ix: &Index, sql: &str, params: Json) -> Vec<Json> {
+    let p = Params::from_json(Some(params)).unwrap();
+    ix.query_with(sql, &p, 1000)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .rows
+        .into_iter()
+        .map(Json::from)
+        .collect()
+}
+
+fn qp_err(ix: &Index, sql: &str, params: Json) -> String {
+    let p = Params::from_json(Some(params)).unwrap();
+    match ix.query_with(sql, &p, 1000) {
+        Ok(r) => panic!("{sql}: expected an error, got {:?}", r.rows),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Values given apart from the SQL act as the literals of their JSON type,
+/// typing included, and never as SQL.
+#[test]
+fn placeholders_take_values_apart_from_the_sql() {
+    let v = Vault::new("links-vault", "params");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let paths = "SELECT path FROM documents WHERE";
+    // A number is typed as one: 950 < 1000 < 1200 compares numerically,
+    // although Beta's budget is the text "950".
+    assert_eq!(
+        qp(
+            &ix,
+            &format!("{paths} budget > ? ORDER BY path"),
+            json!([1000])
+        ),
+        vec![json!(["Projects/Alpha.md"])]
+    );
+    assert_eq!(
+        qp(
+            &ix,
+            &format!("{paths} budget < ? ORDER BY path"),
+            json!([1000])
+        ),
+        vec![json!(["Projects/Beta.md"])]
+    );
+    // Text is text, exactly as the literal '950' would be.
+    assert_eq!(
+        qp(&ix, &format!("{paths} budget = ?"), json!(["950"])),
+        vec![json!(["Projects/Beta.md"])]
+    );
+    // Named, numbered and repeated placeholders.
+    let named = format!("{paths} type = :t AND (status = :s OR status = :s) ORDER BY path");
+    assert_eq!(
+        qp(&ix, &named, json!({"t": "project", ":s": "paused"})),
+        vec![json!(["Projects/Beta.md"])]
+    );
+    assert_eq!(
+        qp(
+            &ix,
+            &format!("{paths} status = ?2 AND type = ?1"),
+            json!(["project", "active"])
+        ),
+        vec![json!(["Projects/Alpha.md"])]
+    );
+    // `?` after `?2` is 3, as in SQLite.
+    assert_eq!(
+        qp(&ix, "SELECT ?2, ?, ?1", json!(["a", "b", "c"])),
+        vec![json!(["b", "c", "a"])]
+    );
+    // A list is the whole list of an IN.
+    assert_eq!(
+        qp(
+            &ix,
+            &format!("{paths} status IN (?) ORDER BY path"),
+            json!([["active", "paused"]])
+        ),
+        vec![json!(["Projects/Alpha.md"]), json!(["Projects/Beta.md"])]
+    );
+    assert_eq!(
+        qp(
+            &ix,
+            &format!("{paths} status NOT IN (?) AND type = ?"),
+            json!([[], "hub"])
+        ),
+        vec![json!(["Home.md"])]
+    );
+    // true/false and null.
+    assert_eq!(
+        qp(&ix, "SELECT ? IS NULL, ?", json!([null, true])),
+        vec![json!([1, 1])]
+    );
+
+    // Hostile text stays one literal.
+    for evil in [
+        "x' OR '1'='1",
+        "x'; DROP TABLE files_t; --",
+        "\\' OR 1=1 --",
+        "'' )) UNION SELECT revision FROM files --",
+        "/* */ ' OR 1=1",
+        "é'\"`\n\t",
+    ] {
+        assert_eq!(
+            qp(&ix, "SELECT ?", json!([evil])),
+            vec![json!([evil])],
+            "{evil}"
+        );
+        assert_eq!(
+            qp(&ix, &format!("{paths} status = ?"), json!([evil])),
+            Vec::<Json>::new()
+        );
+    }
+    // `-?` with a negative number must not become the comment `--5`.
+    assert_eq!(
+        qp(&ix, "SELECT -?, 1 - ?", json!([-5, -5])),
+        vec![json!([5, 6])]
+    );
+    assert_eq!(qp(&ix, "SELECT ? * 2", json!([1.5])), vec![json!([3.0])]);
+    assert_eq!(q(&ix, "SELECT count(*) FROM files"), vec![json!([11])]);
+
+    // Mistakes are refused, with a reason.
+    for (sql, p, why) in [
+        ("SELECT ?, ?", json!([1]), "params has 1 value"),
+        ("SELECT ?", json!([1, 2]), "value 2 is not used"),
+        ("SELECT 1", json!([1]), "no placeholders"),
+        ("SELECT :a", json!([1]), "by name"),
+        ("SELECT ?", json!({"a": 1}), "by position"),
+        ("SELECT :a", json!({"b": 1}), "no value"),
+        ("SELECT ?", json!([{"a": 1}]), "object"),
+        ("SELECT ?", json!([[1, 2]]), "whole list of IN"),
+        ("SELECT 1 IN (?, 2)", json!([[1]]), "whole list of IN"),
+        ("SELECT ?", json!(["a\0b"]), "NUL"),
+        ("SELECT ?0", json!([1]), "from 1"),
+    ] {
+        let e = qp_err(&ix, sql, p);
+        assert!(e.contains(why), "{sql}: {e}");
+    }
+    let e = ix.query("SELECT ?", 10).unwrap_err().to_string();
+    assert!(e.contains("no params"), "{e}");
+
+    // A search's `where` takes them too.
+    let p = Params::from_json(Some(json!({"f": "Projects"}))).unwrap();
+    let r = ix
+        .search_with("budget", Some("folder = :f"), &p, 10, Match::All)
+        .unwrap();
+    assert!(!r.hits.is_empty());
+    assert!(r.hits.iter().all(|h| h.path.starts_with("Projects/")));
+    assert!(ix.search_with("budget", None, &p, 10, Match::All).is_err());
+}
+
+/// `vaultdb index --rebuild` (or a newer VaultDB finding an old schema)
+/// while a server has the index open: the server must keep working on the
+/// same file as everyone else, never on a deleted one.
+#[test]
+fn rebuilding_under_an_open_index_keeps_one_file() {
+    let v = Vault::new("links-vault", "rebuild-live");
+    let mut server = v.open();
+    server.sync(false).unwrap();
+    for stale in [false, true] {
+        let before = q(&server, "SELECT count(*) FROM files");
+        if stale {
+            // An index made by another version of VaultDB.
+            let db = rusqlite_open(&v.0.join(".vaultdb/index.sqlite"));
+            db.execute("UPDATE meta SET value = '0' WHERE key = 'schema'", [])
+                .unwrap();
+        }
+        let mut cli = Index::open(
+            &v.0,
+            Options {
+                rebuild: !stale,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(cli.rebuilt);
+        // Until the rebuild is done, the server still sees the old index.
+        assert_eq!(q(&server, "SELECT count(*) FROM files"), before);
+        let r = cli.sync(false).unwrap();
+        assert_eq!(json!([[r.added]]), json!(before));
+        drop(cli);
+        // The server goes on, and what it indexes is what everyone sees.
+        let note = format!("New {stale}.md");
+        v.write(&note, "# new\n");
+        server.sync(false).unwrap();
+        let later = v.open();
+        assert!(!later.rebuilt);
+        assert_eq!(
+            q(
+                &later,
+                &format!("SELECT count(*) FROM files WHERE path = '{note}'")
+            ),
+            vec![json!([1])]
+        );
+        assert_eq!(
+            q(
+                &server,
+                &format!("SELECT count(*) FROM files WHERE path = '{note}'")
+            ),
+            vec![json!([1])]
+        );
+    }
+    let leftovers: Vec<String> = std::fs::read_dir(v.0.join(".vaultdb"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("rebuild") && !n.ends_with(".lock"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

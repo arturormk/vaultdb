@@ -447,7 +447,13 @@ impl Vault {
             .ok_or_else(|| Error::AlreadyExists(rel.to_string()))
     }
 
-    pub(crate) fn commit(&mut self, lock: &vaultdb_write::VaultLock, ops: &[TxnOp]) -> Result<()> {
+    /// Commit `ops` as one transaction. Returns the conflict copies of late
+    /// writes by other programs.
+    pub(crate) fn commit(
+        &mut self,
+        lock: &vaultdb_write::VaultLock,
+        ops: &[TxnOp],
+    ) -> Result<Vec<String>> {
         let ops_dir = self.root.join(vaultdb_core::OPS_DIR);
         let out = txn::commit(&self.root, &ops_dir, lock, ops).map_err(|e| Error::Io {
             path: ops.first().map_or_else(String::new, op_path),
@@ -461,7 +467,7 @@ impl Vault {
                         preserved.join(", ")
                     );
                 }
-                Ok(())
+                Ok(preserved)
             }
             TxnOutcome::Conflict {
                 path,
@@ -533,6 +539,7 @@ impl Vault {
             regex: true,
             case_sensitive: true,
             filter: None,
+            params: None,
             context: 0,
             limit: usize::MAX,
         };

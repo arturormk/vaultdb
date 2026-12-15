@@ -14,6 +14,8 @@ pub struct GrepOptions<'a> {
     pub case_sensitive: bool,
     /// A VaultDB SQL condition on documents.
     pub filter: Option<&'a str>,
+    /// Values for the placeholders of `filter`.
+    pub params: Option<&'a vaultdb_index::Params>,
     /// Lines of context before and after each match.
     pub context: usize,
     /// Most hits returned (the counts still cover every match).
@@ -177,6 +179,7 @@ mod tests {
             regex: false,
             case_sensitive: false,
             filter: None,
+            params: None,
             context: 1,
             limit: 10,
         }

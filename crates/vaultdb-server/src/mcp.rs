@@ -151,7 +151,9 @@ impl VaultMcp {
             ('missing'|'null'|'text'|'list'|'map'). link_text(x) gives the target of a \
             [[wikilink]]. A missing property is NULL.\n\
             Example: SELECT path, status, due FROM documents WHERE type = 'project' AND \
-            as_date(due) < '2027-01-01' AND contains(tags, 'urgent') ORDER BY due",
+            as_date(due) < '2027-01-01' AND contains(tags, 'urgent') ORDER BY due\n\
+            Values with quotes in them: write ? in the SQL and give the values in params, \
+            e.g. sql \"... WHERE title = ?\", params [\"Rock 'n' roll\"].",
         annotations(read_only_hint = true)
     )]
     async fn query(
@@ -431,6 +433,44 @@ impl VaultMcp {
     ) -> Result<Json<ops::DeleteOut>, String> {
         self.note("delete_note", &ctx, &format!("{:?}", a.path));
         self.run("delete_note", a, ops::delete_note).await
+    }
+
+    #[tool(
+        description = "Make several changes to notes as one: all of them, or none. Use it \
+                       when changes belong together (a note and the notes that refer to \
+                       it, a reorganization, the same property fixed in many notes), so a \
+                       failure never leaves half of them done. Each step is the arguments \
+                       of update_properties, edit_body, create_note, replace_note or \
+                       delete_note, plus \"op\" naming it; at most 1000 steps. Steps run in \
+                       order, and a step sees a note as the earlier steps left it. The first \
+                       step that changes an existing note needs its revision from \
+                       read_note. If any step cannot be made, or a note changed since it \
+                       was read, nothing is written and the error names the step. Returns \
+                       each file's new revision.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn batch(
+        &self,
+        Parameters(a): Parameters<ops::BatchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<Json<ops::BatchOut>, String> {
+        let paths: Vec<String> = a
+            .steps
+            .iter()
+            .take(3)
+            .map(|s| format!("{:?}", s.path()))
+            .collect();
+        let more = if a.steps.len() > 3 { ", …" } else { "" };
+        self.note(
+            "batch",
+            &ctx,
+            &format!("{} step(s): {}{more}", a.steps.len(), paths.join(", ")),
+        );
+        self.run("batch", a, ops::batch).await
     }
 
     #[tool(

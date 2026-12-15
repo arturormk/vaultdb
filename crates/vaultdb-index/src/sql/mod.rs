@@ -2,13 +2,15 @@
 //! typing) and the query functions registered on every connection.
 
 pub mod funcs;
+pub mod params;
 pub mod rewrite;
 
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
 
-pub use rewrite::{RELATIONS, rewrite};
+pub use params::Params;
+pub use rewrite::{RELATIONS, rewrite, rewrite_with};
 
 fn text(v: ValueRef) -> Option<String> {
     match v {

@@ -1,8 +1,10 @@
 //! VaultDB's derived index (C1): a SQLite file, by default
 //! `<vault>/.vaultdb/index.sqlite`, rebuilt from the vault at any time.
 //!
-//! - [`Index::open`] creates it, or deletes and recreates it when the schema or
-//!   the analyzer changed (a stale index is never reused).
+//! - [`Index::open`] creates it, or rebuilds it when the schema or the
+//!   analyzer changed (a stale index is never reused). A rebuild never deletes
+//!   a file other processes may have open: the new index is built beside it
+//!   and copied in when complete (see [`Index::sync`]).
 //! - [`Index::sync`] brings it up to date incrementally: unchanged size and
 //!   mtime skip a file; otherwise its revision decides; removed files go.
 //! - [`Index::query`] runs VaultDB SQL (D2), read-only.
@@ -21,6 +23,7 @@ use serde_json::Value as Json;
 use vaultdb_core::{FileEntry, Resolver, ScanOptions, is_conflict_copy, parse_note, revision};
 
 pub use fts::{Group, Hit, Match, SearchResult, Suggestion};
+pub use sql::Params;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -126,12 +129,81 @@ pub struct Overview {
 }
 
 pub struct Index {
+    /// The index file, or during a rebuild the new index being built.
     conn: Connection,
     root: PathBuf,
     path: PathBuf,
     opts: Options,
     /// Set when `open` had to create the index from scratch.
     pub rebuilt: bool,
+    /// A rebuild waiting for its first sync. Declared after `conn`, so the
+    /// connection closes before the files are removed.
+    rebuild: Option<Rebuild>,
+}
+
+/// An index being rebuilt beside the live one. Other processes (a server, a
+/// watcher) may have the live file open, and deleting it would leave them
+/// working on a file nobody else sees. So the new index is built in
+/// `<index>.rebuild`, then copied over the live file with SQLite's backup
+/// API, in one write transaction: readers see the old index or the new one.
+struct Rebuild {
+    tmp: PathBuf,
+    /// One rebuild at a time (`<index>.rebuild.lock`).
+    _lock: std::fs::File,
+}
+
+impl Drop for Rebuild {
+    fn drop(&mut self) {
+        remove_db(&self.tmp);
+    }
+}
+
+/// Remove a database file and its companions, if present.
+fn remove_db(p: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", p.display()));
+    }
+}
+
+/// Files that belong to the index at `path`, by suffix.
+const OWN_SUFFIXES: [&str; 10] = [
+    "",
+    "-wal",
+    "-shm",
+    "-journal",
+    ".lock",
+    ".rebuild",
+    ".rebuild-wal",
+    ".rebuild-shm",
+    ".rebuild-journal",
+    ".rebuild.lock",
+];
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+fn create_schema(conn: &mut Connection, root: &Path) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(schema::SCHEMA)?;
+    tx.execute(
+        "INSERT INTO meta VALUES ('schema', ?1), ('analyzer', ?2), ('vault', ?3)",
+        params![
+            schema::VERSION,
+            schema::analyzer_version(),
+            root.display().to_string()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn not_a_database(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Sql(rusqlite::Error::SqliteFailure(f, _))
+            if f.code == rusqlite::ErrorCode::NotADatabase
+    )
 }
 
 fn connect(path: &Path) -> Result<Connection> {
@@ -171,6 +243,13 @@ fn schema_is_ours(conn: &Connection) -> Result<bool> {
 /// An exclusive `flock` on `p`, created if missing (never through a
 /// symlink), held until the file is dropped.
 fn lock_file(p: &Path) -> Result<std::fs::File> {
+    let file = lock_file_unlocked(p)?;
+    file.lock().map_err(io(p))?;
+    Ok(file)
+}
+
+/// The file for [`lock_file`], not yet locked.
+fn lock_file_unlocked(p: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
     #[cfg(unix)]
@@ -178,9 +257,7 @@ fn lock_file(p: &Path) -> Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
-    let file = opts.open(p).map_err(io(p))?;
-    file.lock().map_err(io(p))?;
-    Ok(file)
+    opts.open(p).map_err(io(p))
 }
 
 fn is_symlink(p: &Path) -> bool {
@@ -225,8 +302,8 @@ impl Index {
                 root.join(".vaultdb").display()
             )));
         }
-        for suffix in ["", "-wal", "-shm", "-journal", ".lock"] {
-            let p = PathBuf::from(format!("{}{suffix}", path.display()));
+        for suffix in OWN_SUFFIXES {
+            let p = with_suffix(&path, suffix);
             if is_symlink(&p) {
                 return Err(Error::Unsafe(format!("{} is a symbolic link", p.display())));
             }
@@ -234,53 +311,70 @@ impl Index {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(io(dir))?;
         }
-        // One process at a time decides whether the index is current and
-        // creates it if not. Without this, two processes opening a vault with
-        // no index both create the schema (one fails), or one deletes the
-        // file the other has just created and is using.
-        let _creating = lock_file(&PathBuf::from(format!("{}.lock", path.display())))?;
-        let mut conn = connect(&path)?;
-        let has_meta: bool = conn.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name = 'meta'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? > 0;
-        let current = !opts.rebuild
-            && has_meta
-            && meta(&conn, "schema").as_deref() == Some(schema::VERSION)
-            && meta(&conn, "analyzer") == Some(schema::analyzer_version())
-            && schema_is_ours(&conn)?;
-        let mut rebuilt = false;
-        if !current {
-            // Disposable (C1): start over rather than migrate.
-            drop(conn);
-            for suffix in ["", "-wal", "-shm", "-journal"] {
-                let p = PathBuf::from(format!("{}{suffix}", path.display()));
-                if p.exists() {
-                    std::fs::remove_file(&p).map_err(io(&p))?;
+        loop {
+            // One process at a time decides whether the index is current and
+            // creates it if not. Without this, two processes opening a vault
+            // with no index both create the schema (one fails).
+            let creating = lock_file(&with_suffix(&path, ".lock"))?;
+            let mut conn = match connect(&path) {
+                // Not a database at all: nobody can be using it.
+                Err(e) if not_a_database(&e) => {
+                    remove_db(&path);
+                    connect(&path)?
                 }
+                r => r?,
+            };
+            let has_meta: bool = conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'meta'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? > 0;
+            let current = !opts.rebuild
+                && has_meta
+                && meta(&conn, "schema").as_deref() == Some(schema::VERSION)
+                && meta(&conn, "analyzer") == Some(schema::analyzer_version())
+                && schema_is_ours(&conn)?;
+            let index = |conn, rebuilt, rebuild| Index {
+                conn,
+                root: root.clone(),
+                path: path.clone(),
+                opts: opts.clone(),
+                rebuilt,
+                rebuild,
+            };
+            if current {
+                return Ok(index(conn, false, None));
             }
-            conn = connect(&path)?;
-            let tx = conn.transaction()?;
-            tx.execute_batch(schema::SCHEMA)?;
-            tx.execute(
-                "INSERT INTO meta VALUES ('schema', ?1), ('analyzer', ?2), ('vault', ?3)",
-                params![
-                    schema::VERSION,
-                    schema::analyzer_version(),
-                    root.display().to_string()
-                ],
-            )?;
-            tx.commit()?;
-            rebuilt = true;
+            let empty = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })? == 0;
+            if empty {
+                create_schema(&mut conn, &root)?;
+                return Ok(index(conn, true, None));
+            }
+            // Disposable (C1): start over rather than migrate, beside the
+            // live index (see `Rebuild`).
+            let lock_path = with_suffix(&path, ".rebuild.lock");
+            let lock = lock_file_unlocked(&lock_path)?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    // Another process is rebuilding: wait for it, then
+                    // look again.
+                    drop((creating, conn));
+                    lock.lock().map_err(io(&lock_path))?;
+                    continue;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(io(&lock_path)(e)),
+            }
+            let tmp = with_suffix(&path, ".rebuild");
+            // Left by a rebuild that stopped half-way (it held the lock).
+            remove_db(&tmp);
+            let rebuild = Rebuild { tmp, _lock: lock };
+            let mut fresh = connect(&rebuild.tmp)?;
+            create_schema(&mut fresh, &root)?;
+            return Ok(index(fresh, true, Some(rebuild)));
         }
-        Ok(Index {
-            conn,
-            root,
-            path,
-            opts,
-            rebuilt,
-        })
     }
 
     pub fn root(&self) -> &Path {
@@ -304,11 +398,40 @@ impl Index {
             && let Ok(rel) = dir.join(name).strip_prefix(&self.root)
         {
             let rel = rel.to_string_lossy().replace('\\', "/");
-            for suffix in ["", "-wal", "-shm", "-journal"] {
+            for suffix in OWN_SUFFIXES {
                 s.insert(format!("{rel}{suffix}"));
             }
         }
         s
+    }
+
+    /// Copy a rebuilt index over the live file and continue on it.
+    fn finish_rebuild(&mut self) -> Result<()> {
+        let mut live = connect(&self.path)?;
+        {
+            use rusqlite::backup::{Backup, StepResult};
+            let backup = Backup::new(&self.conn, &mut live)?;
+            let start = Instant::now();
+            // All pages in one step: one write transaction on the live file.
+            loop {
+                match backup.step(-1)? {
+                    StepResult::Done => break,
+                    StepResult::More => {}
+                    _ => {
+                        if start.elapsed() > std::time::Duration::from_secs(30) {
+                            return Err(Error::Unsafe(format!(
+                                "{} stayed busy for 30 s; the rebuilt index was not copied in",
+                                self.path.display()
+                            )));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        self.conn = live;
+        self.rebuild = None;
+        Ok(())
     }
 
     /// Bring the index up to date with the vault. With `full`, every file is
@@ -416,13 +539,32 @@ impl Index {
             r.get::<_, i64>(0)
         })? as usize;
         tx.commit()?;
+        if self.rebuild.is_some() {
+            self.finish_rebuild()?;
+            // Others may have indexed newer changes into the live file
+            // while this was built; catch up with them.
+            let again = self.sync(false)?;
+            report.errors.extend(again.errors);
+            report.documents = again.documents;
+        }
         report.elapsed_ms = t0.elapsed().as_millis();
         Ok(report)
     }
 
     /// Run a VaultDB SQL query (read-only), returning at most `limit` rows.
     pub fn query(&self, vaultdb_sql: &str, limit: usize) -> Result<QueryResult> {
-        let sql = sql::rewrite(vaultdb_sql).map_err(Error::Query)?;
+        self.query_with(vaultdb_sql, &Params::None, limit)
+    }
+
+    /// [`Index::query`] with values for the query's placeholders (`?`,
+    /// `:name`): see [`sql::params`].
+    pub fn query_with(
+        &self,
+        vaultdb_sql: &str,
+        params: &Params,
+        limit: usize,
+    ) -> Result<QueryResult> {
+        let sql = sql::rewrite_with(vaultdb_sql, params).map_err(Error::Query)?;
         let mut st = self
             .conn
             .prepare(&sql)
@@ -453,9 +595,10 @@ impl Index {
         })
     }
 
-    /// The SQL a VaultDB query becomes (for `--explain`).
-    pub fn rewrite(&self, vaultdb_sql: &str) -> Result<String> {
-        sql::rewrite(vaultdb_sql).map_err(Error::Query)
+    /// The SQL a VaultDB query becomes (for `--explain`), with the values
+    /// of its placeholders as literals.
+    pub fn rewrite(&self, vaultdb_sql: &str, params: &Params) -> Result<String> {
+        sql::rewrite_with(vaultdb_sql, params).map_err(Error::Query)
     }
 
     /// Full-text search. `filter` is a VaultDB SQL condition on documents,
@@ -469,11 +612,28 @@ impl Index {
         limit: usize,
         mode: Match,
     ) -> Result<SearchResult> {
+        self.search_with(query, filter, &Params::None, limit, mode)
+    }
+
+    /// [`Index::search`] with values for the placeholders of `filter`.
+    pub fn search_with(
+        &self,
+        query: &str,
+        filter: Option<&str>,
+        params: &Params,
+        limit: usize,
+        mode: Match,
+    ) -> Result<SearchResult> {
         let restrict = match filter {
             Some(f) => Some(
-                sql::rewrite(&format!("SELECT path FROM documents WHERE {f}"))
+                sql::rewrite_with(&format!("SELECT path FROM documents WHERE {f}"), params)
                     .map_err(Error::Query)?,
             ),
+            None if !params.is_empty() => {
+                return Err(Error::Query(
+                    "params were given, but there is no `where` condition to use them".into(),
+                ));
+            }
             None => None,
         };
         fts::search(&self.conn, query, restrict.as_deref(), limit, mode).map_err(Error::Search)

@@ -118,10 +118,10 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 
 | Command | What it does |
 |---|---|
-| `vaultdb index [--full] [--rebuild]` | Update the index and report what changed. `--full` re-hashes every file; `--rebuild` starts from scratch. |
+| `vaultdb index [--full] [--rebuild]` | Update the index and report what changed. `--full` re-hashes every file; `--rebuild` starts from scratch (safe while a server runs: the new index is built beside the old one and copied in when complete). |
 | `vaultdb info` | Vault and index status: files, notes, frontmatter errors, links, unresolved links, conflict copies. |
-| `vaultdb query "<sql>" [--limit N] [--explain]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. |
-| `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
+| `vaultdb query "<sql>" [--limit N] [--explain] [--params JSON]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. `--params` gives the values of `?` or `:name` placeholders (see [Values from outside](#values-from-outside-placeholders)). |
+| `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any] [--params JSON]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
 | `vaultdb grep "<text>" [-E] [-s] [-w "<condition>"] [--context N] [--limit N]` | Lines of notes that contain the text exactly, ignoring case: `-E` for a regular expression, `-s` to match case. A fallback for what search cannot express; see [Grep](#grep). |
 | `vaultdb read <path>... [--body]` | Print files, or with `--body` only the text after their frontmatter. Several files are separated by `==> path <==` lines. With `--format json`: path, revision, properties, `body_line`, and the content or body (for several paths, `{notes, errors}`). |
 
@@ -154,6 +154,7 @@ Projects/Alpha.md:11-13 § Risks
 | `vaultdb write <path> --expect REV < file` | Replace a whole file. The revision is required. |
 | `vaultdb mv <path> <new path or folder/> [--expect REV] [--allow-unfixed-links]` | Move or rename a note, attachment or folder and update every link to what moved. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
 | `vaultdb rm <path> [--permanent] [--expect REV]` | Delete a file or folder into the vault's `.trash/` folder (a file also for good). |
+| `vaultdb batch [STEPS]` | Several changes as one transaction, all or none: a JSON list of steps, from STEPS or standard input. See [Several changes at once](#several-changes-at-once). |
 | `vaultdb attach <file> <path> [--embed-in NOTE --note-revision REV [--heading H]]` | Store a local file (image, PDF, ...) at exactly `<path>`, never replacing anything, and optionally embed it in a note in the same change. See [Attachments](#attachments). |
 | `vaultdb attach <file> <path> --replace REV` | Give the attachment at `<path>` a new version of the same type; the old one goes to `.trash/`. |
 | `vaultdb serve [--stdio \| --port N]` | Run the [MCP server and JSON API](#the-mcp-server-and-json-api). |
@@ -246,6 +247,32 @@ How links are resolved:
 | `get(map, 'key')` | A value from a map property. |
 | `kind(x)` | `missing`, `null`, `text`, `list` or `map`. |
 | `link_text(x)` | The target of a `[[wikilink]]` value, such as `location: "[[Shelf A]]"`. |
+
+### Values from outside (placeholders)
+
+A program that puts names, numbers or user input into a query should not
+paste them into the SQL. Write `?` (or `:name`) instead, and give the values
+in `params` (`--params` in the CLI): an array for `?`, `?2`, or an object for
+`:name`. `search` and `grep` take them for their `where` condition too.
+
+```sh
+$ vaultdb query "SELECT path FROM documents WHERE type = :type AND budget > :min" \
+      --params '{"type": "project", "min": 1000}'
+path
+-----------------
+Projects/Alpha.md
+1 row
+```
+
+- **A value acts as the same literal written in the query**, typing
+  included: `1000` is a number, so `budget > ?` compares numerically;
+  `"1000"` is the text `'1000'`.
+- **A list fills an `IN`**: `status IN (?)` with `[["active", "paused"]]`.
+- **A value never becomes SQL.** Text is placed in the parsed query as a
+  literal made of hex digits only, so quotes, backslashes and comment
+  markers in it stay text.
+- Mistakes are refused: a placeholder without a value, a value no
+  placeholder uses, `?` given an object, `:name` given an array.
 
 ## Search syntax
 
@@ -437,6 +464,43 @@ suffix that still matches (`[[Projects/Alpha]]` after moving `Projects` into
 `Work/`) are left alone. Folders have no revision, so `expected_revision` does
 not apply to them.
 
+### Several changes at once
+
+`batch` (MCP and JSON API; `vaultdb batch`) applies several changes as one
+journaled transaction: every one, or none. Use it when changes belong
+together, such as a note and the notes that refer to it, a reorganization,
+or the same property fixed in many notes, so a failure never leaves half of
+them done.
+
+```json
+{"steps": [
+  {"op": "update_properties", "path": "Items/Drill.md", "expected_revision": "blake3:…",
+   "set": {"location": "[[Case 2]]"}},
+  {"op": "edit_body", "path": "Places/Case 2.md", "expected_revision": "blake3:…",
+   "edits": [{"op": "append", "heading": "Contents", "text": "- [[Drill]]"}]},
+  {"op": "create_note", "path": "Items/Drill bits.md", "properties": {"location": "[[Case 2]]"}},
+  {"op": "delete_note", "path": "Items/Old drill.md"}]}
+```
+
+- **Steps** are the arguments of `update_properties`, `edit_body`,
+  `create_note`, `replace_note` or `delete_note`, with `op` naming one. At
+  most 1000 steps.
+- **In order:** a step sees a note as the earlier steps left it. The first
+  step that changes an existing note needs its `expected_revision`; later
+  steps on that note may leave it out.
+- **All or nothing:** every step is worked out first, under the vault lock;
+  then all files are written in one transaction that checks each file's
+  revision again. If a step cannot be made, or another program changed one of
+  the files, nothing changes, and the error names the step (`step 3 ("…")
+  failed, so nothing was changed: …`).
+- **The result** gives each step's `changed` (and, for body edits, the lines
+  written), and each file's new `revision`.
+- Moves are not batch steps: `move_note` already changes every linking note
+  in one transaction. Deletes take files, not folders.
+- **Cost** (release build, a real vault): 700 property changes in one batch
+  took about 10 s. 4.6 s was the transaction, mostly one fsync per file; the
+  rest was updating the index for 700 changed notes.
+
 `delete_note` and `vaultdb rm` move the file or folder to the vault's `.trash/` folder
 (Obsidian's own trash), keeping its folder path there (`.trash/Projects/Old.md`,
 then `Old 1.md`, ...). `permanent` (`--permanent`) deletes a file for good;
@@ -554,7 +618,7 @@ its real address and token path filled in.
 | Tool | Kind | What it does |
 |---|---|---|
 | `vault_info` | read | Note count, folders, every frontmatter property with how often it is used, its kinds and common values, common tags, unresolved links, conflict copies. Agents should call this first. |
-| `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000). |
+| `query` | read | One VaultDB SQL `SELECT`. The tool description documents the dialect. Arguments: `sql`, optional `limit` (default 100, max 1000) and `params` (values for `?` or `:name` placeholders). |
 | `grep` | read | Fallback: lines containing an exact substring, or matching a regular expression (`regex: true`). Arguments: `pattern`, optional `regex`, `case_sensitive`, `where`, `context` and `limit`. Hits look like search hits; counts and `truncated` say how many matches exist. |
 | `search` | read | Full-text search. Arguments: `query`, optional `where` (SQL condition), `limit` and `match` (`all` or `any`). Each hit says where it matched. If nothing matches in full, the result is `partial`, with each group's note count and an `explanation`. |
 | `read_notes` | read | Several notes in one call (at most 20 `paths`, optional `part`), each as `read_note` returns it. Paths that cannot be read are listed under `errors`; the rest are still returned. |
@@ -566,6 +630,7 @@ its real address and token path filled in.
 | `create_note` | write | `path`, optional `properties` and `body`. Fails if the file exists. |
 | `move_note` | write | Move or rename a note, attachment or folder and update every link to what moved: `path`, `new_path` (a note keeps its extension, and goes into an existing folder or one ending in `/`; for a folder, its own new path), optional `expected_revision` (files only) and `allow_unfixed_links`. Returns the notes whose links changed and `other_mentions` of the old name. See [Moving, renaming and deleting](#moving-renaming-and-deleting). |
 | `delete_note` | write | Move a file or folder to the vault's `.trash/` (a file also `permanent: true`): `path`, optional `expected_revision`. Returns the notes that still link to it. |
+| `batch` | write | Several changes as one transaction, all or none: `steps`, each the arguments of `update_properties`, `edit_body`, `create_note`, `replace_note` or `delete_note` plus `op`. See [Several changes at once](#several-changes-at-once). |
 | `attach_file` | write | Add an image, PDF or other file at exactly `path` (never replacing anything): `content_base64` (at most 16 MB), optional `embed_in` + `note_revision` (+ `heading`) to embed it in a note in the same change. See [Attachments](#attachments). |
 | `replace_file` | write | A new version of an attachment, same path and type: `path`, `content_base64`, `expected_revision`. The old version is kept in `.trash/`. |
 | `replace_note` | write | Rewrite a whole note: `path`, `content`, `expected_revision`. |
