@@ -11,6 +11,10 @@ Files travel as plain HTTP beside the operations: `GET /files/<path>` with
 ranges and scaled images, `PUT /files/<path>` and resumable tus uploads for
 writing, and signed links so browsers can load vault files.
 
+This describes version 1.0 of the API. Within 1.x it changes only by
+additions, and `GET /api` reports the server's version: see
+[Compatibility](#compatibility).
+
 - [Starting the server](#starting-the-server)
 - [Authentication and access](#authentication-and-access)
 - [Requests and responses](#requests-and-responses)
@@ -24,6 +28,8 @@ writing, and signed links so browsers can load vault files.
   [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
 - [Limits](#limits)
+- [Compatibility](#compatibility): what may change within 1.x, and what
+  will not
 
 ## Starting the server
 
