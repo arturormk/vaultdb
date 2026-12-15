@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/*"]
+# Scripts only (Python and JavaScript), not a crate.
+exclude = ["tools/tus-check"]
 
 [workspace.package]
 edition = "2024"

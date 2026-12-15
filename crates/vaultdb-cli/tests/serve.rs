@@ -1201,3 +1201,265 @@ fn uploads_with_put() {
         .collect();
     assert!(staged.is_empty(), "{staged:?}");
 }
+
+fn meta(pairs: &[(&str, &str)]) -> String {
+    use base64::Engine as _;
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{k} {}",
+                base64::engine::general_purpose::STANDARD.encode(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn resumable_uploads_with_tus() {
+    let vault = vault_copy("tus");
+    let (_server, port, bearer) = start_http(&vault);
+    let auth = ("Authorization", bearer.as_str());
+    let tus = ("Tus-Resumable", "1.0.0");
+    let stream = ("Content-Type", "application/offset+octet-stream");
+    let req = |method: &str, path: &str, headers: &[(&str, &str)], body: Option<&[u8]>| {
+        let mut h = vec![auth];
+        h.extend_from_slice(headers);
+        http_req(port, method, path, &h, body)
+    };
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 241) as u8).collect();
+    let len = data.len().to_string();
+
+    // What the server supports.
+    let (s, h, _) = req("OPTIONS", "/uploads", &[], None);
+    assert_eq!(s, 204);
+    assert_eq!(header(&h, "tus-version"), Some("1.0.0"));
+    let ext = header(&h, "tus-extension").unwrap();
+    for e in [
+        "creation",
+        "creation-with-upload",
+        "termination",
+        "expiration",
+    ] {
+        assert!(ext.contains(e), "{ext}");
+    }
+    assert_eq!(header(&h, "tus-max-size"), Some("4294967296"));
+
+    // Refused at creation: no protocol version, no path, a note, a file
+    // that exists, a wrong revision to replace, too large.
+    let m = meta(&[("path", "assets/movie.bin")]);
+    let (s, h, _) = req(
+        "POST",
+        "/uploads",
+        &[("Upload-Length", &len), ("Upload-Metadata", &m)],
+        None,
+    );
+    assert_eq!((s, header(&h, "tus-version")), (412, Some("1.0.0")));
+    for (metadata, want) in [
+        (meta(&[("name", "x.bin")]), 400),
+        (meta(&[("path", "Notes/x.md")]), 400),
+        (meta(&[("path", "assets/diagram.svg")]), 412),
+        (
+            meta(&[
+                ("path", "assets/diagram.svg"),
+                ("expected_revision", "blake3:00"),
+            ]),
+            412,
+        ),
+        (
+            meta(&[("path", "assets/x.bin"), ("content_revision", "abc")]),
+            400,
+        ),
+    ] {
+        let (s, _, b) = req(
+            "POST",
+            "/uploads",
+            &[tus, ("Upload-Length", &len), ("Upload-Metadata", &metadata)],
+            None,
+        );
+        assert_eq!(s, want, "{metadata}: {}", String::from_utf8_lossy(&b));
+    }
+    let (s, _, _) = req(
+        "POST",
+        "/uploads",
+        &[
+            tus,
+            ("Upload-Length", "5000000000"),
+            ("Upload-Metadata", &m),
+        ],
+        None,
+    );
+    assert_eq!(s, 413);
+
+    // Create, then send it in pieces.
+    let (s, h, _) = req(
+        "POST",
+        "/uploads",
+        &[tus, ("Upload-Length", &len), ("Upload-Metadata", &m)],
+        None,
+    );
+    assert_eq!(s, 201);
+    let url = header(&h, "location").unwrap().to_string();
+    assert!(url.starts_with("/uploads/"), "{url}");
+    assert!(header(&h, "upload-expires").unwrap().ends_with("GMT"));
+    let offset = |url: &str| {
+        let (s, h, _) = req("HEAD", url, &[tus], None);
+        assert_eq!(s, 200);
+        assert_eq!(header(&h, "cache-control"), Some("no-store"));
+        assert_eq!(header(&h, "upload-length"), Some(len.as_str()));
+        header(&h, "upload-offset")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(offset(&url), 0);
+    let (s, _, _) = req(
+        "PATCH",
+        &url,
+        &[tus, ("Upload-Offset", "0")],
+        Some(&data[..10]),
+    );
+    assert_eq!(s, 415, "without the offset stream type");
+    let (s, h, _) = req(
+        "PATCH",
+        &url,
+        &[tus, stream, ("Upload-Offset", "5")],
+        Some(&data[..10]),
+    );
+    assert_eq!((s, header(&h, "upload-offset")), (409, Some("0")));
+    let (s, h, _) = req(
+        "PATCH",
+        &url,
+        &[tus, stream, ("Upload-Offset", "0")],
+        Some(&data[..100_000]),
+    );
+    assert_eq!((s, header(&h, "upload-offset")), (204, Some("100000")));
+    assert!(
+        !vault.join("assets/movie.bin").exists(),
+        "nothing before the end"
+    );
+
+    // A connection that breaks off: what arrived is kept.
+    {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            c,
+            "PATCH {url} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {bearer}\r\n\
+             Tus-Resumable: 1.0.0\r\nContent-Type: application/offset+octet-stream\r\n\
+             Upload-Offset: 100000\r\nContent-Length: 100000\r\n\r\n"
+        )
+        .unwrap();
+        c.write_all(&data[100_000..150_000]).unwrap();
+        c.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let resumed = (0..50)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            offset(&url)
+        })
+        .find(|&o| o == 150_000);
+    assert_eq!(resumed, Some(150_000));
+
+    // Resume from there; the last piece commits.
+    let (s, h, b) = req(
+        "PATCH",
+        &url,
+        &[tus, stream, ("Upload-Offset", "150000")],
+        Some(&data[150_000..]),
+    );
+    assert_eq!(s, 204, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(header(&h, "upload-offset"), Some(len.as_str()));
+    let rev = header(&h, "x-vaultdb-revision").unwrap().to_string();
+    assert_eq!(std::fs::read(vault.join("assets/movie.bin")).unwrap(), data);
+    let (s, _, b) = req("GET", &url, &[], None);
+    let info: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(
+        (s, &info["done"], &info["result"]["revision"]),
+        (200, &json!(true), &json!(rev))
+    );
+    assert_eq!(offset(&url), data.len());
+    let (s, _, _) = req(
+        "PATCH",
+        &url,
+        &[tus, stream, ("Upload-Offset", &len)],
+        Some(b"x"),
+    );
+    assert_eq!(s, 409, "a complete upload takes nothing more");
+
+    // Replace it, all in the creation request (creation-with-upload).
+    let mut second = data.clone();
+    second.reverse();
+    let m2 = meta(&[("path", "assets/movie.bin"), ("expected_revision", &rev)]);
+    let (s, h, b) = req(
+        "POST",
+        "/uploads",
+        &[
+            tus,
+            stream,
+            ("Upload-Length", &len),
+            ("Upload-Metadata", &m2),
+        ],
+        Some(&second),
+    );
+    assert_eq!(s, 201, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(header(&h, "upload-offset"), Some(len.as_str()));
+    assert!(header(&h, "x-vaultdb-revision").is_some());
+    assert_eq!(
+        std::fs::read(vault.join("assets/movie.bin")).unwrap(),
+        second
+    );
+    assert_eq!(
+        std::fs::read(vault.join(".trash/assets/movie.bin")).unwrap(),
+        data
+    );
+
+    // A content_revision that does not match: nothing is written, the
+    // upload is gone.
+    let m3 = meta(&[("path", "assets/other.bin"), ("content_revision", &rev)]);
+    let (_, h, _) = req(
+        "POST",
+        "/uploads",
+        &[tus, ("Upload-Length", "3"), ("Upload-Metadata", &m3)],
+        None,
+    );
+    let url3 = header(&h, "location").unwrap().to_string();
+    let (s, _, b) = req(
+        "PATCH",
+        &url3,
+        &[tus, stream, ("Upload-Offset", "0")],
+        Some(b"abc"),
+    );
+    assert_eq!(s, 400, "{}", String::from_utf8_lossy(&b));
+    assert!(!vault.join("assets/other.bin").exists());
+    assert_eq!(req("HEAD", &url3, &[tus], None).0, 404);
+
+    // Termination, and ids that are not ids.
+    let (_, h, _) = req(
+        "POST",
+        "/uploads",
+        &[
+            tus,
+            ("Upload-Length", "3"),
+            ("Upload-Metadata", &meta(&[("path", "assets/gone.bin")])),
+        ],
+        None,
+    );
+    let url4 = header(&h, "location").unwrap().to_string();
+    assert_eq!(req("DELETE", &url4, &[tus], None).0, 204);
+    assert_eq!(req("HEAD", &url4, &[tus], None).0, 404);
+    assert_eq!(
+        req("HEAD", "/uploads/..%2f..%2fHome.md", &[tus], None).0,
+        404
+    );
+
+    // Only the records of finished uploads are left, no bytes.
+    let parts: Vec<_> = std::fs::read_dir(vault.join(".vaultdb/uploads"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".json"))
+        .collect();
+    assert!(parts.is_empty(), "{parts:?}");
+}

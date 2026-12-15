@@ -337,21 +337,68 @@ impl Vault {
         self.attachment_path(rel).map(|_| ())
     }
 
-    /// Delete uploads left unfinished for a day (a client that went away).
+    /// Delete uploads nobody has added to for a day (a client that went
+    /// away), with everything kept about them: the files of one upload share
+    /// a name before the extension, and the newest of them counts.
     pub fn prune_uploads(&self) -> usize {
         let dir = self.root.join(vaultdb_core::OPS_DIR).join("uploads");
         let Ok(entries) = std::fs::read_dir(dir) else {
             return 0;
         };
-        entries
-            .flatten()
-            .filter(|e| {
-                e.metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > STALE_UPLOAD))
-            })
-            .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        let mut groups: std::collections::HashMap<String, (std::time::SystemTime, Vec<_>)> =
+            std::collections::HashMap::new();
+        for e in entries.flatten() {
+            let Ok(modified) = e.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.split('.').next().unwrap_or_default().to_string();
+            let g = groups
+                .entry(id)
+                .or_insert((std::time::SystemTime::UNIX_EPOCH, Vec::new()));
+            g.0 = g.0.max(modified);
+            g.1.push(e.path());
+        }
+        groups
+            .into_values()
+            .filter(|(newest, _)| newest.elapsed().is_ok_and(|age| age > STALE_UPLOAD))
+            .flat_map(|(_, files)| files)
+            .filter(|f| std::fs::remove_file(f).is_ok())
             .count()
+    }
+
+    /// How long an upload nobody adds to is kept.
+    pub fn upload_lifetime(&self) -> std::time::Duration {
+        STALE_UPLOAD
+    }
+
+    /// Before an upload starts: could it be committed now? `rel` must be a
+    /// path for a file (not a note), free when `expected` is `None`, else at
+    /// revision `expected`. Checked again at the commit, which is what
+    /// counts; this spares a client sending gigabytes that cannot land.
+    pub fn check_upload(&self, rel: &str, expected: Option<&str>) -> Result<()> {
+        let full = self.attachment_path(rel)?;
+        match expected {
+            None if std::fs::symlink_metadata(&full).is_ok() => {
+                Err(Error::AlreadyExists(rel.to_string()))
+            }
+            None => Ok(()),
+            Some(exp) => {
+                let current = vaultdb_write::fsx::file_rev(&full)
+                    .map_err(io_err(rel))?
+                    .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+                if current == exp {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict {
+                        path: rel.into(),
+                        expected: exp.into(),
+                        current: Some(current),
+                        proposal: None,
+                    })
+                }
+            }
+        }
     }
 
     fn check_staged(&self, rel: &str, staged: &Staged) -> Result<Option<String>> {

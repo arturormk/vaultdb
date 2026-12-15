@@ -16,6 +16,7 @@ mod files;
 pub mod log;
 pub mod mcp;
 pub mod ops;
+mod tus;
 pub mod watch;
 
 use std::net::SocketAddr;
@@ -26,7 +27,7 @@ use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, options, post};
 use rmcp::ServiceExt;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -85,6 +86,14 @@ pub fn router(handle: Handle, log: Log, token: String) -> axum::Router {
         .route("/api", get(api_list))
         .route("/api/{op}", post(api_call))
         .route("/files/{*path}", get(files::get_file).put(files::put_file))
+        .route("/uploads", post(tus::create).merge(options(tus::options)))
+        .route(
+            "/uploads/{id}",
+            get(tus::get)
+                .head(tus::head)
+                .patch(tus::patch)
+                .delete(tus::delete),
+        )
         .with_state(Api {
             core: handle,
             log: log.clone(),

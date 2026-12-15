@@ -74,7 +74,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
 - `crates/vaultdb-server/`: `vaultdb serve`: MCP (stdio or HTTP `/mcp`) and the
   JSON API (`POST /api/<operation>`), both over `src/ops.rs`, and
   `GET`/`PUT /files/<path>` (streamed bytes, ranges, scaled images, uploads
-  staged in `.vaultdb/uploads/`; `src/files.rs`, D23); the file watcher
+  staged in `.vaultdb/uploads/`; `src/files.rs`, D23), resumable tus uploads
+  at `/uploads` (`src/tus.rs`, D24); the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
   token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `search`, `info`,
@@ -95,6 +96,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   - `tools/mcp-lab`: VaultDB over MCP with `rmcp` (stdio and streamable HTTP)
     plus a plain JSON API, all on one engine core; `client_check.py` drives it
     with the official Python SDK (spike 5). Superseded by `vaultdb-server`.
+  - `tools/tus-check`: VaultDB's tus uploads driven by the official tus
+    clients (tuspy, tus-js-client): interrupt, resume, commit (D24).
   - `query-lab` and `write-lab` also build as libraries, so later spikes reuse
     the engine and the verified writes instead of copying them.
 - `tests/fixtures/`: committed fixture vaults with hard cases. Tests copy them

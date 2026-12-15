@@ -586,7 +586,9 @@ so video players can seek. `?size=N` returns an image scaled down (cached
 in `.vaultdb/thumbs/`, never in the vault). The ETag is the file's revision,
 and `?rev=` pins one. `PUT /files/<path>` uploads a file of up to 4 GB as raw
 bytes. It needs `If-None-Match: *` to create or `If-Match: "<revision>"` to
-replace, so nothing is overwritten blindly. See
+replace, so nothing is overwritten blindly. For large files over unreliable
+connections, `/uploads` takes resumable uploads with the standard
+[tus](https://tus.io) protocol, so existing tus clients work unchanged. See
 [Files and images](docs/JSON-API.md#files-and-images).
 
 ```sh

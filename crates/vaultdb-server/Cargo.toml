@@ -13,6 +13,7 @@ blake3 = "1"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = "0.3.4"
 http-range-header = "1.1.0"
+httpdate = "1"
 libc = "0.2.191"
 notify = "9.0.0"
 rmcp = { version = "3.13.0", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }

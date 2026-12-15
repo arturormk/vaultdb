@@ -13,7 +13,7 @@ JSON-RPC envelope.
 - [Errors](#errors)
 - [Revisions and concurrency](#revisions-and-concurrency)
 - [Files and images](#files-and-images): `GET /files/<path>`, range requests,
-  scaled images, uploads with `PUT`
+  scaled images, uploads with `PUT`, [resumable uploads (tus)](#resumable-uploads-tus)
 - [Operations](#operations): [reading](#reading) · [writing notes](#writing-notes) ·
   [moving and deleting](#moving-and-deleting) · [attachments](#attachments)
 - [A client in Python](#a-client-in-python)
@@ -74,6 +74,7 @@ user. Remote access is deliberately not offered.
 | `POST /api/<operation>` | Runs an operation. The body is a JSON object of arguments. |
 | `GET /files/<path>` | A file's bytes (or a range of them), or a scaled image. See [Files and images](#files-and-images). |
 | `PUT /files/<path>` | Upload a file's raw bytes, up to 4 GB. See [Uploading with PUT](#uploading-with-put). |
+| `/uploads` | Resumable uploads with the tus protocol. See [Resumable uploads (tus)](#resumable-uploads-tus). |
 
 - Send `Content-Type: application/json`. Without it the server answers 415.
 - An empty body counts as `{}`. Only `vault_info` takes no arguments.
@@ -265,8 +266,79 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "If-None-Match: *" \
   took 4.9 s, because the old version is copied to `.trash/` and both are
   hashed. The server's memory stayed at about 20 MB throughout.
 - An upload is all or nothing. A broken connection leaves nothing behind, and
-  the next try starts from the beginning. Resumable uploads in pieces are
-  not offered yet.
+  the next try starts from the beginning. For large files over unreliable
+  connections, use [resumable uploads](#resumable-uploads-tus).
+
+### Resumable uploads (tus)
+
+`/uploads` speaks [tus 1.0](https://tus.io/protocols/resumable-upload), the
+standard protocol for resumable uploads, so existing clients work unchanged:
+tus-js-client (and Uppy), tuspy, and clients for Go, Java, iOS and Android.
+A file is sent in pieces. A connection that breaks loses only the piece in
+flight, and the client resumes where the server says the upload ends. As
+with `PUT`, nothing appears in the vault until the last byte has arrived;
+the file is then committed in one step.
+
+Supported: the core protocol and the `creation`, `creation-with-upload`,
+`termination` and `expiration` extensions. Not supported: `concatenation`
+(parallel uploads), `checksum` per piece, and `Upload-Defer-Length`.
+
+| Request | Effect |
+|---|---|
+| `OPTIONS /uploads` | 204 with `Tus-Version`, `Tus-Extension` and `Tus-Max-Size` (4 GB). |
+| `POST /uploads` | Create an upload: `Upload-Length` and `Upload-Metadata` (below). 201 with `Location: /uploads/<id>`. A body with `Content-Type: application/offset+octet-stream` is the first piece. |
+| `HEAD /uploads/<id>` | `Upload-Offset`: how many bytes have arrived. |
+| `PATCH /uploads/<id>` | Append a piece at `Upload-Offset`, sent as `application/offset+octet-stream`. 204 with the new `Upload-Offset`. The piece that completes the upload commits it, and its response carries `ETag` and `X-VaultDB-Revision`. |
+| `DELETE /uploads/<id>` | Abandon an upload. |
+| `GET /uploads/<id>` | VaultDB's addition: the upload's state as JSON, and once it is committed, the commit's `result` (the JSON of `attach_file` or `replace_file`). |
+
+Every request except `OPTIONS` needs `Tus-Resumable: 1.0.0`, and the bearer
+token as everywhere.
+
+**Metadata.** `Upload-Metadata` holds comma-separated pairs of a key and a
+base64 value; tus clients take a plain map and encode it.
+
+| Key | |
+|---|---|
+| **`path`** | The vault path of the file, such as `Attachments/talk.mp4`. |
+| `expected_revision` | Replace the file at this revision; the old version goes to `.trash/`. Without it, the upload creates a file that must not exist yet. A file is never overwritten blindly. |
+| `content_revision` | The `blake3:` revision of the whole file, computed by the client. The upload is checked against it before it is committed. |
+
+```js
+import * as tus from "tus-js-client";
+new tus.Upload(file, {
+  endpoint: "http://127.0.0.1:8765/uploads",
+  headers: { Authorization: `Bearer ${token}` },
+  metadata: { path: "Attachments/talk.mp4" },
+  chunkSize: 8 << 20,
+  onSuccess: () => console.log("in the vault"),
+}).start();
+```
+
+- **Checked twice.** When the upload is created, the server checks that it
+  could be committed: the path is allowed, nothing exists there (or it is at
+  `expected_revision`), and the size is within 4 GB. A failure is a 412 or a
+  400 straight away, before any bytes are sent. The same checks run again at
+  the commit, and only that one counts: if the file changed in the meantime,
+  the last `PATCH` gets 412 and nothing is written.
+- **A failed commit removes the upload**, because its bytes can't be used.
+  That covers a changed file, content that doesn't match its extension or
+  `content_revision`, and so on. `HEAD` then gives 404, and a client starting
+  over creates a new upload, which reports the problem at once.
+- **Statuses:** 409 for a `PATCH` at the wrong offset (the response has the
+  right `Upload-Offset`), 423 while another request is adding to the same
+  upload, 404 for an unknown or expired upload, 412 for a missing or other
+  `Tus-Resumable` version.
+- **Expiry:** an upload nobody adds to for 24 hours is deleted. Responses
+  carry `Upload-Expires`. A committed upload's record, for `GET`, lasts as
+  long.
+- **Where:** pieces are kept in `.vaultdb/uploads/`, never in the vault, so
+  Obsidian and sync tools never see a partial file.
+- **Checked with the official clients:** tuspy and tus-js-client 4.3.1.
+  Each interrupted an upload, resumed it from its URL in a new client, and
+  committed an identical file (`tools/tus-check/`). A 190 MB upload in 16 MB
+  pieces took 0.56 s on a release build.
+
 ### Scaled images
 
 - **Output format:** an image with an alpha channel becomes PNG, anything
@@ -769,9 +841,9 @@ def close_project(path, attempts=3):
   reads all of it to compute its revision (about 0.4 s per GB); later ones
   start at once. An upload is hashed as it arrives and again when it is
   committed.
-- **No resumable uploads, and no signed URLs.** A `PUT` that breaks off
-  starts again from the beginning, and a browser's `<img>` or `<video>`
-  can't fetch vault files, because it can't send the token.
+- **No signed URLs.** A browser's `<img>` or `<video>` can't fetch vault
+  files, because it can't send the token. Browser code can still fetch with
+  the header, and upload with tus-js-client.
 - **Linux.** Atomic verified writes use `RENAME_EXCHANGE`, and moves that
   rewrite links need `renameat2`. See [README.md, Limitations](../README.md#limitations).
 - **Unstable.** The API is at 0.1.0, and operations and fields may still

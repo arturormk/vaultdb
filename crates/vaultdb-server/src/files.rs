@@ -46,7 +46,7 @@ pub struct FileQuery {
 
 const SANDBOX: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox";
 
-fn bad(message: String) -> Failure {
+pub(crate) fn bad(message: String) -> Failure {
     Failure {
         kind: Kind::BadRequest,
         message,
@@ -131,7 +131,7 @@ pub(crate) async fn get_file(
     (StatusCode::OK, h, Body::from(bytes)).into_response()
 }
 
-fn set(h: &mut HeaderMap, name: header::HeaderName, value: &str) {
+pub(crate) fn set(h: &mut HeaderMap, name: header::HeaderName, value: &str) {
     if let Ok(v) = HeaderValue::from_str(value) {
         h.insert(name, v);
     }
@@ -262,7 +262,7 @@ async fn send_file(f: OpenFile, headers: &HeaderMap, cache: &str) -> Response {
     (status, h, Body::from_stream(body.chain(tail))).into_response()
 }
 
-fn internal(message: String) -> Failure {
+pub(crate) fn internal(message: String) -> Failure {
     Failure {
         kind: Kind::Internal,
         message,
@@ -370,17 +370,36 @@ pub(crate) async fn put_file(
         Err(Received::TooBig) => return too_big(),
         Err(Received::Failed(f)) => return failure(f),
     };
-    let rel = path.clone();
+    let expected = match pre {
+        Precondition::Create => None,
+        Precondition::Replace(rev) => Some(rev),
+    };
+    match commit_staged(&api, path, staged, expected).await {
+        Ok((status, h, out)) => (status, h, axum::Json(out)).into_response(),
+        Err(r) => r,
+    }
+}
+
+/// Commit an upload staged on disk: create `rel` (`expected` is `None`) or
+/// replace it at revision `expected`. The status (201 or 200), headers with
+/// the new revision, and the same JSON as `attach_file`/`replace_file`; a
+/// failed precondition is 412.
+pub(crate) async fn commit_staged(
+    api: &Api,
+    rel: String,
+    staged: Staged,
+    expected: Option<String>,
+) -> Result<(StatusCode, HeaderMap, serde_json::Value), Response> {
     let done = api
         .core
-        .call(move |v| match pre {
-            Precondition::Create => v.attach_staged(&rel, &staged).map(|a| {
+        .call(move |v| match expected {
+            None => v.attach_staged(&rel, &staged).map(|a| {
                 (
                     StatusCode::CREATED,
                     serde_json::to_value(ops::AttachOut::from(a)),
                 )
             }),
-            Precondition::Replace(rev) => v.replace_staged(&rel, &staged, &rev).map(|r| {
+            Some(rev) => v.replace_staged(&rel, &staged, &rev).map(|r| {
                 (
                     StatusCode::OK,
                     serde_json::to_value(ops::ReplaceFileOut::from(r)),
@@ -391,17 +410,29 @@ pub(crate) async fn put_file(
     match done {
         Ok((status, Ok(out))) => {
             let revision = out["revision"].as_str().unwrap_or_default().to_string();
-            let mut h = HeaderMap::new();
-            set(&mut h, header::ETAG, &format!("\"{revision}\""));
-            set(
-                &mut h,
-                header::HeaderName::from_static("x-vaultdb-revision"),
-                &revision,
-            );
-            (status, h, axum::Json(out)).into_response()
+            Ok((status, revision_headers(&revision), out))
         }
-        Ok((_, Err(e))) => failure(internal(e.to_string())),
-        Err(e @ (Error::Conflict { .. } | Error::AlreadyExists(_))) => {
+        Ok((_, Err(e))) => Err(failure(internal(e.to_string()))),
+        Err(e) => Err(precondition_failure(e)),
+    }
+}
+
+pub(crate) fn revision_headers(revision: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    set(&mut h, header::ETAG, &format!("\"{revision}\""));
+    set(
+        &mut h,
+        header::HeaderName::from_static("x-vaultdb-revision"),
+        revision,
+    );
+    h
+}
+
+/// An engine error as a response, where "it exists" and "it is at another
+/// revision" are failed HTTP preconditions (412).
+pub(crate) fn precondition_failure(e: Error) -> Response {
+    match e {
+        Error::Conflict { .. } | Error::AlreadyExists(_) => {
             let mut f = Failure::from(e);
             f.kind = Kind::Conflict;
             (
@@ -410,11 +441,11 @@ pub(crate) async fn put_file(
             )
                 .into_response()
         }
-        Err(e) => failure(e.into()),
+        e => failure(e.into()),
     }
 }
 
-fn too_big() -> Response {
+pub(crate) fn too_big() -> Response {
     let f = bad(format!(
         "the file is over the limit of {} GB",
         MAX_UPLOAD >> 30
@@ -426,9 +457,49 @@ fn too_big() -> Response {
         .into_response()
 }
 
-enum Received {
+pub(crate) enum Received {
     TooBig,
     Failed(Failure),
+}
+
+/// Append the request body to `out`, at most `limit` bytes, feeding
+/// `hash` if given. Whatever arrived is flushed to the file even when the
+/// body breaks off (a resumable upload keeps it). Returns the bytes written.
+pub(crate) async fn append_body(
+    out: &mut tokio::fs::File,
+    body: Body,
+    limit: u64,
+    mut hash: Option<&mut blake3::Hasher>,
+) -> Result<u64, Received> {
+    let io = |e: std::io::Error| Received::Failed(internal(format!("staging the upload: {e}")));
+    let mut size: u64 = 0;
+    let mut chunks = body.into_data_stream();
+    let mut outcome = Ok(());
+    while let Some(chunk) = chunks.next().await {
+        let chunk: Bytes = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                outcome = Err(Received::Failed(bad(format!(
+                    "the upload did not arrive whole: {e}"
+                ))));
+                break;
+            }
+        };
+        if size + chunk.len() as u64 > limit {
+            outcome = Err(Received::TooBig);
+            break;
+        }
+        if let Some(h) = hash.as_deref_mut() {
+            h.update(&chunk);
+        }
+        if let Err(e) = out.write_all(&chunk).await {
+            outcome = Err(io(e));
+            break;
+        }
+        size += chunk.len() as u64;
+    }
+    out.flush().await.map_err(io)?;
+    outcome.map(|()| size)
 }
 
 /// Write the request body to `file`, hashing it as it arrives.
@@ -441,19 +512,7 @@ async fn receive(file: &std::path::Path, body: Body) -> Result<Staged, Received>
         .await
         .map_err(io)?;
     let mut hash = blake3::Hasher::new();
-    let mut size: u64 = 0;
-    let mut chunks = body.into_data_stream();
-    while let Some(chunk) = chunks.next().await {
-        let chunk: Bytes = chunk
-            .map_err(|e| Received::Failed(bad(format!("the upload did not arrive whole: {e}"))))?;
-        size += chunk.len() as u64;
-        if size > MAX_UPLOAD {
-            return Err(Received::TooBig);
-        }
-        hash.update(&chunk);
-        out.write_all(&chunk).await.map_err(io)?;
-    }
-    out.flush().await.map_err(io)?;
+    let size = append_body(&mut out, body, MAX_UPLOAD, Some(&mut hash)).await?;
     drop(out);
     Ok(Staged {
         file: file.to_path_buf(),
