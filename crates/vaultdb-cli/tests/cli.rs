@@ -238,7 +238,13 @@ fn read_and_write_commands() {
 
     let d = json(&vaultdb(&vault, &["--format", "json", "read", note]));
     let rev = d["revision"].as_str().unwrap().to_string();
-    assert_eq!(d["props"]["status"], "active");
+    assert_eq!(d["properties"]["status"], "active");
+    // Same field names as the API's read_note.
+    assert_eq!(d["frontmatter"], "ok");
+    assert!(
+        d.get("props").is_none() && d.get("fm_status").is_none(),
+        "{d}"
+    );
     let whole = std::fs::read_to_string(vault.join(note)).unwrap();
     let body = String::from_utf8(vaultdb(&vault, &["read", "--body", note]).stdout).unwrap();
     assert!(
@@ -326,7 +332,7 @@ fn read_and_write_commands() {
     }
     let d = json(&vaultdb(&vault, &["--format", "json", "read", note]));
     assert_eq!(
-        d["props"],
+        d["properties"],
         serde_json::json!({"type": "project", "status": "done", "cost": "1500", "due": "2026-03-01", "tags": [], "code": "007"})
     );
 

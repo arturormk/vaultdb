@@ -129,8 +129,8 @@ impl VaultMcp {
     #[tool(
         description = "Run one read-only SELECT in VaultDB SQL (SQLite syntax).\n\
             Relations (one row per…):\n\
-            - documents (note): path, folder, basename, size, modified, revision, fm_status \
-            ('ok'|'none'|'error'), lines. Every frontmatter property is also a column, by name; \
+            - documents (note): path, folder, basename, size, modified, revision, frontmatter \
+            ('ok'|'none'|'error'), frontmatter_error, lines, properties (all as JSON). Every frontmatter property is also a column, by name; \
             quote names with spaces or dashes: \"due date\".\n\
             - properties (property, and list item): path, key, idx (position; NULL for the \
             property itself), value, kind (text|list|map|null).\n\

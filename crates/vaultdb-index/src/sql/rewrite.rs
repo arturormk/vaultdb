@@ -8,14 +8,14 @@
 //!
 //! The rewriter:
 //! 1. accepts a single read-only `SELECT` (anything else is refused),
-//! 2. turns property identifiers into JSON lookups (`props ->> '$."quantity"'`);
+//! 2. turns property identifiers into JSON lookups (`properties ->> '$."quantity"'`);
 //!    system columns (`path`, `folder`, ...) and SELECT aliases are left alone,
 //! 3. applies *implicit late typing* where the context is unambiguous: a property
 //!    compared with a number, used in arithmetic, `BETWEEN` numbers, `IN` a list of
 //!    numbers, or inside `SUM`/`AVG`, is wrapped in `as_number(...)`; compared with
 //!    `TRUE`/`FALSE`, in `as_bool(...)`,
 //! 4. passes a property to the JSON-aware functions (`contains`, `kind`, `get`) as
-//!    a JSON fragment (`props -> '$."tags"'`), so lists and strings stay distinct.
+//!    a JSON fragment (`properties -> '$."tags"'`), so lists and strings stay distinct.
 //! 5. sorts untyped values by value, not by text: an `ORDER BY` on a property (or
 //!    on `properties.value`) becomes three keys, so each value is placed by what
 //!    it is, without knowing the property's type: missing values, then numbers
@@ -49,10 +49,10 @@ pub const RELATIONS: &[(&str, &[&str])] = &[
             "size",
             "modified",
             "revision",
-            "fm_status",
-            "fm_error",
+            "frontmatter",
+            "frontmatter_error",
             "lines",
-            "props",
+            "properties",
         ],
     ),
     (
@@ -269,8 +269,8 @@ fn json_path(key: &str) -> Result<String, String> {
 
 fn access(qual: &Option<String>, key: &str, op: &str) -> Result<Expr, String> {
     let col = match qual {
-        Some(t) => format!("\"{t}\".props"),
-        None => "props".to_string(),
+        Some(t) => format!("\"{t}\".properties"),
+        None => "properties".to_string(),
     };
     Ok(parse_expr(&format!("{col} {op} {}", json_path(key)?)))
 }
@@ -579,8 +579,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "SELECT props ->> '$.\"name\"' AS \"name\", props ->> '$.\"quantity\"' AS \"quantity\" FROM documents \
-             WHERE props ->> '$.\"type\"' = 'inventory-item' AND as_number(props ->> '$.\"quantity\"') > 1"
+            "SELECT properties ->> '$.\"name\"' AS \"name\", properties ->> '$.\"quantity\"' AS \"quantity\" FROM documents \
+             WHERE properties ->> '$.\"type\"' = 'inventory-item' AND as_number(properties ->> '$.\"quantity\"') > 1"
         );
     }
 
@@ -593,7 +593,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             out,
-            "SELECT path, folder AS f, props ->> '$.\"name\"' AS n FROM documents WHERE f <> '' ORDER BY f"
+            "SELECT path, folder AS f, properties ->> '$.\"name\"' AS n FROM documents WHERE f <> '' ORDER BY f"
         );
     }
 
@@ -602,18 +602,18 @@ mod tests {
         let out =
             rewrite("SELECT location, SUM(quantity) FROM documents GROUP BY location").unwrap();
         assert!(
-            out.contains("SUM(as_number(props ->> '$.\"quantity\"'))"),
+            out.contains("SUM(as_number(properties ->> '$.\"quantity\"'))"),
             "{out}"
         );
         let out = rewrite("SELECT path FROM documents WHERE contains(tags, 'usb-c')").unwrap();
         assert!(
-            out.contains("contains(props -> '$.\"tags\"', 'usb-c')"),
+            out.contains("contains(properties -> '$.\"tags\"', 'usb-c')"),
             "{out}"
         );
         let out = rewrite("SELECT d.name, l.room FROM documents d JOIN documents l ON l.basename = link_text(d.location)").unwrap();
         assert!(
-            out.contains("\"l\".props ->> '$.\"room\"'")
-                && out.contains("link_text(\"d\".props ->> '$.\"location\"')"),
+            out.contains("\"l\".properties ->> '$.\"room\"'")
+                && out.contains("link_text(\"d\".properties ->> '$.\"location\"')"),
             "{out}"
         );
         assert!(rewrite("SELECT name FROM documents a, documents b").is_err());
@@ -626,7 +626,7 @@ mod tests {
                 "CASE WHEN {x} IS NULL THEN 0 WHEN as_number({x}) IS NOT NULL THEN 1 ELSE 2 END{dir}, as_number({x}){dir}, {x}{dir}"
             )
         };
-        let budget = "props ->> '$.\"budget\"'";
+        let budget = "properties ->> '$.\"budget\"'";
         assert_eq!(
             rewrite("SELECT basename FROM documents ORDER BY budget DESC, path").unwrap(),
             format!(
@@ -676,7 +676,7 @@ mod tests {
 
     #[test]
     fn select_list_names_are_columns_not_aliases() {
-        let summary = "props ->> '$.\"summary\"'";
+        let summary = "properties ->> '$.\"summary\"'";
         assert_eq!(
             rewrite(
                 "SELECT path, substr(summary, 1, 50) AS summary FROM documents ORDER BY summary"
@@ -689,7 +689,7 @@ mod tests {
         // Typing still applies inside the SELECT list.
         assert_eq!(
             rewrite("SELECT budget * 2 AS budget FROM documents").unwrap(),
-            "SELECT as_number(props ->> '$.\"budget\"') * 2 AS budget FROM documents"
+            "SELECT as_number(properties ->> '$.\"budget\"') * 2 AS budget FROM documents"
         );
     }
 

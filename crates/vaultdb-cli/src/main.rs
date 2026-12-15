@@ -669,8 +669,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         Cmd::Serve { .. } => unreachable!("handled above"),
         Cmd::Read { paths, body } => {
             let as_json = |d: &vaultdb_engine::Document| {
-                let mut v = json!({ "path": d.path, "revision": d.revision, "fm_status": d.fm_status,
-                                    "props": d.props, "body_line": d.body_line });
+                let mut v = json!({ "path": d.path, "revision": d.revision, "frontmatter": d.fm_status,
+                                    "properties": d.props, "body_line": d.body_line });
                 if body {
                     v["body"] = json!(d.body());
                 } else {

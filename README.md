@@ -123,7 +123,7 @@ modification time, so it takes ~30 ms on a vault of 2,000 files.
 | `vaultdb query "<sql>" [--limit N] [--explain] [--params JSON]` | Run one read-only [VaultDB SQL](#vaultdb-sql) query. `--explain` prints the SQLite query it becomes. `--params` gives the values of `?` or `:name` placeholders (see [Values from outside](#values-from-outside-placeholders)). |
 | `vaultdb search "<words>" [-w "<condition>"] [--limit N] [--any] [--params JSON]` | [Full-text search](#search-syntax), optionally restricted by a SQL condition on documents. |
 | `vaultdb grep "<text>" [-E] [-s] [-w "<condition>"] [--context N] [--limit N]` | Lines of notes that contain the text exactly, ignoring case: `-E` for a regular expression, `-s` to match case. A fallback for what search cannot express; see [Grep](#grep). |
-| `vaultdb read <path>... [--body]` | Print files, or with `--body` only the text after their frontmatter. Several files are separated by `==> path <==` lines. With `--format json`: path, revision, properties, `body_line`, and the content or body (for several paths, `{notes, errors}`). |
+| `vaultdb read <path>... [--body]` | Print files, or with `--body` only the text after their frontmatter. Several files are separated by `==> path <==` lines. With `--format json`: `path`, `revision`, `frontmatter`, `properties`, `body_line`, and `content` or `body`, named as in the API's `read_note` (for several paths, `{notes, errors}`). |
 
 ```text
 $ vaultdb query "SELECT path, line FROM links WHERE resolved = 'Projects/Alpha.md' AND path <> resolved"
@@ -206,7 +206,7 @@ Quote property names that are not plain identifiers: `"due date"`,
 
 | Relation | One row per | Columns |
 |---|---|---|
-| `documents` | note | `path`, `folder`, `basename`, `size`, `modified`, `revision`, `fm_status` (`ok`/`none`/`error`), `fm_error`, `lines`, `props` (all properties as JSON), plus every property by name |
+| `documents` | note | `path`, `folder`, `basename`, `size`, `modified`, `revision`, `frontmatter` (`ok`/`none`/`error`), `frontmatter_error`, `lines`, `properties` (all properties as JSON), plus every property by name |
 | `properties` | property, and each list item | `path`, `key`, `idx` (position; NULL for the property itself), `value`, `kind` (`text`/`list`/`map`/`null`) |
 | `sections` | heading | `path`, `heading`, `level` (0 = text before the first heading), `line_start`, `line_end` |
 | `links` | link | `path`, `line`, `kind` (`wikilink`/`markdown`/`property`), `embed`, `target`, `subpath`, `display`, `resolved` (a path or NULL), `status` (`resolved`/`unresolved`/`ambiguous`/`external`) |

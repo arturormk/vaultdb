@@ -81,7 +81,7 @@ pub fn as_date(s: &str) -> Option<String> {
     None
 }
 
-/// Kind of a JSON fragment, as produced by `props -> '$.key'`.
+/// Kind of a JSON fragment, as produced by `properties -> '$.key'`.
 /// SQL NULL (and the empty string the rewriter substitutes for it) means "missing".
 pub fn kind(json: Option<&str>) -> &'static str {
     match json.map(str::trim) {

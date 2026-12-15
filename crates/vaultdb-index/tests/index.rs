@@ -92,7 +92,7 @@ fn files_documents_and_exclusions() {
     // Broken frontmatter: still a document, with the error and its body.
     let broken = q(
         &ix,
-        "SELECT fm_status, fm_error IS NOT NULL, props FROM documents WHERE path = 'Broken.md'",
+        "SELECT frontmatter, frontmatter_error IS NOT NULL, properties FROM documents WHERE path = 'Broken.md'",
     );
     assert_eq!(broken, [json!(["error", 1, {}])]);
     assert_eq!(
@@ -152,13 +152,24 @@ fn properties_are_queryable_with_late_typing() {
             json!(["role", 1, "reviewer"])
         ]
     );
-    // props comes back as JSON, not as a JSONB blob.
+    // properties comes back as JSON, not as a JSONB blob.
     assert_eq!(
         q(
             &ix,
-            "SELECT props FROM documents WHERE path = 'Projects/Beta.md'"
+            "SELECT properties FROM documents WHERE path = 'Projects/Beta.md'"
         ),
         [json!([{"type": "project", "status": "paused", "budget": "950"}])]
+    );
+    // The `properties` column of documents and the `properties` relation
+    // live side by side, in one query too.
+    assert_eq!(
+        q(
+            &ix,
+            "SELECT p.value, properties ->> '$.budget', d.properties ->> '$.type' \
+             FROM documents d JOIN properties p ON p.path = d.path \
+             WHERE d.path = 'Projects/Beta.md' AND p.key = 'status'"
+        ),
+        [json!(["paused", "950", "project"])]
     );
     // Columns are named after what was written.
     let r = ix

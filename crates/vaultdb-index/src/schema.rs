@@ -1,11 +1,13 @@
 //! The index schema. Internal tables end in `_t`/`_rows`; users and agents
 //! query the views, whose columns are listed in `sql::rewrite::RELATIONS`.
+//! The views name columns as the API does (`frontmatter`, `properties`),
+//! whatever the internal tables call them.
 //!
 //! Everything here is derived from the vault and disposable (C1): when
 //! [`VERSION`] or the analyzer changes, the index file is deleted and rebuilt.
 
 /// Bump when the schema or the meaning of any stored value changes.
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 
 /// Stemmers and their version: a change means different tokens (D3).
 pub fn analyzer_version() -> String {
@@ -78,7 +80,7 @@ CREATE VIEW files AS
 CREATE VIEW documents AS
   SELECT d.path, d.folder, d.basename, f.size,
          strftime('%Y-%m-%dT%H:%M:%SZ', f.mtime_ns / 1000000000, 'unixepoch') AS modified, f.revision,
-         d.fm_status, d.fm_error, d.lines, d.props
+         d.fm_status AS frontmatter, d.fm_error AS frontmatter_error, d.lines, d.props AS properties
   FROM documents_t d JOIN files_t f ON f.path = d.path;
 CREATE VIEW properties AS
   SELECT d.path, r.key, r.idx, r.value, r.kind FROM property_rows r JOIN documents_t d ON d.id = r.doc_id;
