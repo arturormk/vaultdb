@@ -152,6 +152,51 @@ pub struct Index {
     /// the connection's `data_version` then: another connection's change
     /// to the index makes the next sync build them again.
     resolver: Option<(Resolver, i64)>,
+    /// Checkpoints are left to a [`Checkpointer`] (see
+    /// [`Index::defer_checkpoints`]).
+    deferred: bool,
+}
+
+/// A second connection to the index that moves the write-ahead log into the
+/// index file, so the connection that writes never has to: SQLite's own
+/// checkpoint runs inside whichever commit fills the log, and flushes the
+/// index file to disk there (10–60 ms every ~1,000 pages on a busy disk).
+pub struct Checkpointer {
+    conn: Connection,
+}
+
+impl Checkpointer {
+    /// Open a connection to the index file at `path`.
+    pub fn open(path: &Path) -> Result<Checkpointer> {
+        Ok(Checkpointer {
+            conn: connect(path)?,
+        })
+    }
+
+    /// Copy what the log holds into the index file, without waiting for
+    /// readers or writers (`PASSIVE`): a writer meanwhile just goes on
+    /// appending. Returns the log's size and how much of it is now copied,
+    /// in pages.
+    ///
+    /// The log starts over only when a write begins with all of it copied,
+    /// which under steady writes rarely happens: past `limit` pages, the
+    /// rest is copied with writers held back (`TRUNCATE`), which is quick
+    /// right after a `PASSIVE` one, and the log is emptied.
+    pub fn run(&self, limit: i64) -> Result<(i64, i64)> {
+        let (log, copied) = self.checkpoint("PASSIVE")?;
+        if log > limit {
+            return self.checkpoint("RESTART");
+        }
+        Ok((log, copied))
+    }
+
+    fn checkpoint(&self, mode: &str) -> Result<(i64, i64)> {
+        Ok(self
+            .conn
+            .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
+                Ok((r.get(1)?, r.get(2)?))
+            })?)
+    }
 }
 
 /// An index being rebuilt beside the live one. Other processes (a server, a
@@ -358,6 +403,7 @@ impl Index {
                 syncs: 0,
                 known: HashMap::new(),
                 resolver: None,
+                deferred: false,
             };
             if current {
                 return Ok(index(conn, false, None));
@@ -400,6 +446,15 @@ impl Index {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Stop this connection's own checkpoints: a long-running process (the
+    /// server) runs a [`Checkpointer`] instead, so that no write waits for
+    /// one. Without it the log grows until the last connection closes.
+    pub fn defer_checkpoints(&mut self) -> Result<()> {
+        self.deferred = true;
+        self.conn.execute_batch("PRAGMA wal_autocheckpoint=0")?;
+        Ok(())
     }
 
     /// Which folders are part of the vault.
@@ -448,6 +503,9 @@ impl Index {
         }
         self.conn = live;
         self.rebuild = None;
+        if self.deferred {
+            self.conn.execute_batch("PRAGMA wal_autocheckpoint=0")?;
+        }
         Ok(())
     }
 

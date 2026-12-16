@@ -1513,3 +1513,41 @@ fn sync_paths_matches_a_fresh_index() {
     }
     std::fs::remove_dir_all(&other_dir).unwrap();
 }
+
+/// With checkpoints deferred, writes leave them to a `Checkpointer` on
+/// another connection, which copies the whole log while the index stays open.
+#[test]
+fn deferred_checkpoints_are_left_to_the_checkpointer() {
+    let v = Vault::new("links-vault", "checkpoint");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    ix.defer_checkpoints().unwrap();
+    let ck = vaultdb_index::Checkpointer::open(ix.path()).unwrap();
+    ck.run(i64::MAX).unwrap();
+    // Far more than SQLite's own threshold of 1,000 pages.
+    for i in 0..300 {
+        v.write(
+            &format!("Bulk/n{i}.md"),
+            &format!("# {i}\n{}\n", "text ".repeat(400)),
+        );
+        ix.sync_paths(&[format!("Bulk/n{i}.md")]).unwrap();
+    }
+    let (log, copied) = ck.run(i64::MAX).unwrap();
+    assert!(
+        log > 1000,
+        "the log was checkpointed by the writer: {log} pages"
+    );
+    assert_eq!(copied, log);
+    assert_eq!(
+        q(&ix, "SELECT count(*) FROM documents WHERE folder = 'Bulk'"),
+        vec![json!([300])]
+    );
+    // Past the limit, the log starts over: the next write is at its start.
+    // (With no write racing the checkpoint, it would start over anyway; the
+    // case `RESTART` is for, steady writes, was checked against a server.)
+    ck.run(10).unwrap();
+    v.write("Bulk/last.md", "# last\n");
+    ix.sync_paths(&["Bulk/last.md"]).unwrap();
+    let (log, _) = ck.run(i64::MAX).unwrap();
+    assert!(log < 100, "the log did not start over: {log} pages");
+}

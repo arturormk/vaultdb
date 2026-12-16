@@ -235,6 +235,14 @@ impl Vault {
         Ok(report)
     }
 
+    /// Leave the index's checkpoints to a [`vaultdb_index::Checkpointer`] on
+    /// another thread, so writes never wait for one; returns the index
+    /// file's path for it.
+    pub fn defer_checkpoints(&mut self) -> Result<PathBuf> {
+        self.index.defer_checkpoints()?;
+        Ok(self.index.path().to_path_buf())
+    }
+
     /// Bring just these files (vault-relative) up to date, without walking
     /// the vault: see [`Index::sync_paths`].
     pub fn sync_paths<S: AsRef<str>>(&mut self, paths: &[S]) -> Result<SyncReport> {

@@ -59,10 +59,46 @@ pub fn start(root: &Path, opts: ServeOptions, log: &Log) -> Result<Handle, BoxEr
     for e in &report.errors {
         log.line(&format!("[start] warning: {e}"));
     }
+    spawn_checkpointer(&handle, log)?;
     if let Some(w) = opts.watch {
         watch::spawn(handle.clone(), root, scan, report.dirs, w, log.clone())?;
     }
     Ok(handle)
+}
+
+/// How often the index's write-ahead log is copied into the index file.
+const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Past this many pages (16 MB at 4 KB a page) the log is emptied, holding
+/// writes back for a moment; below it, checkpoints never hold them.
+const CHECKPOINT_LIMIT: i64 = 4096;
+
+/// Checkpoint the index on a thread of its own, with its own connection,
+/// instead of inside whichever write fills the log (which then waited
+/// 10–60 ms for the index file to reach the disk).
+fn spawn_checkpointer(handle: &Handle, log: &Log) -> Result<(), BoxError> {
+    let path = handle
+        .call_blocking(|v| v.defer_checkpoints())
+        .ok_or("the engine stopped")??;
+    let ck = vaultdb_index::Checkpointer::open(&path)?;
+    let log = log.clone();
+    std::thread::Builder::new()
+        .name("vaultdb-checkpoint".into())
+        .spawn(move || {
+            let mut failing = false;
+            loop {
+                std::thread::sleep(CHECKPOINT_EVERY);
+                match ck.run(CHECKPOINT_LIMIT) {
+                    Ok(_) => failing = false,
+                    // Said once, not every second.
+                    Err(e) if !failing => {
+                        failing = true;
+                        log.line(&format!("[index] checkpoint failed: {e} (will retry)"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        })?;
+    Ok(())
 }
 
 /// MCP over stdin/stdout until the client disconnects.
