@@ -10,6 +10,7 @@
 //!   (spike 4): renames, moves and deletes that update links elsewhere.
 //! - [`yaml_value`]: JSON value → frontmatter value for property edits.
 
+pub mod copies;
 pub mod fsx;
 pub mod txn;
 pub mod verified;

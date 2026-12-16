@@ -34,10 +34,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use vaultdb_engine::{Error, MAX_UPLOAD, OpenFile, Staged};
+use vaultdb_engine::{ConflictCopy, Error, MAX_UPLOAD, OpenFile, Staged};
 
 use crate::ops::{self, Failure, Kind};
-use crate::{Api, failure, off_thread};
+use crate::{Api, failure, failure_with, off_thread};
 
 #[derive(Debug, Deserialize)]
 pub struct FileQuery {
@@ -410,21 +410,25 @@ pub(crate) async fn commit_staged(
     staged: Staged,
     expected: Option<String>,
 ) -> Result<(StatusCode, HeaderMap, serde_json::Value), Response> {
-    let done = api
+    let (done, copies) = api
         .core
-        .call(move |v| match expected {
-            None => v.attach_staged(&rel, &staged).map(|a| {
-                (
-                    StatusCode::CREATED,
-                    serde_json::to_value(ops::AttachOut::from(a)),
-                )
-            }),
-            Some(rev) => v.replace_staged(&rel, &staged, &rev).map(|r| {
-                (
-                    StatusCode::OK,
-                    serde_json::to_value(ops::ReplaceFileOut::from(r)),
-                )
-            }),
+        .call(move |v| {
+            v.take_conflict_copies();
+            let done = match expected {
+                None => v.attach_staged(&rel, &staged).map(|a| {
+                    (
+                        StatusCode::CREATED,
+                        serde_json::to_value(ops::AttachOut::from(a)),
+                    )
+                }),
+                Some(rev) => v.replace_staged(&rel, &staged, &rev).map(|r| {
+                    (
+                        StatusCode::OK,
+                        serde_json::to_value(ops::ReplaceFileOut::from(r)),
+                    )
+                }),
+            };
+            (done, v.take_conflict_copies())
         })
         .await;
     match done {
@@ -433,7 +437,7 @@ pub(crate) async fn commit_staged(
             Ok((status, revision_headers(&revision), out))
         }
         Ok((_, Err(e))) => Err(failure(internal(e.to_string()))),
-        Err(e) => Err(precondition_failure(e)),
+        Err(e) => Err(precondition_failure(e, copies)),
     }
 }
 
@@ -450,18 +454,18 @@ pub(crate) fn revision_headers(revision: &str) -> HeaderMap {
 
 /// An engine error as a response, where "it exists" and "it is at another
 /// revision" are failed HTTP preconditions (412).
-pub(crate) fn precondition_failure(e: Error) -> Response {
+pub(crate) fn precondition_failure(e: Error, copies: Vec<ConflictCopy>) -> Response {
     match e {
         Error::Conflict { .. } | Error::AlreadyExists(_) => {
             let mut f = Failure::from(e);
             f.kind = Kind::Conflict;
             (
                 StatusCode::PRECONDITION_FAILED,
-                axum::Json(serde_json::json!({ "error": f })),
+                axum::Json(ops::error_json(&f, copies)),
             )
                 .into_response()
         }
-        e => failure(e.into()),
+        e => failure_with(e.into(), copies),
     }
 }
 

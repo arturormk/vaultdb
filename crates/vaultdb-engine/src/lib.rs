@@ -32,6 +32,7 @@ use vaultdb_write::{Outcome, VaultLock};
 
 pub use vaultdb_core::body::{BodyEdit, LineRange, Target};
 pub use vaultdb_index::{Change, Changes, Group, Hit, Match, Options, Params, SearchResult};
+pub use vaultdb_write::copies::Holds;
 pub use vaultdb_write::{Op, Value, yaml_value};
 
 #[derive(Debug, thiserror::Error)]
@@ -162,6 +163,15 @@ pub struct Written {
     /// The write happened but refreshing the index failed (it will catch up
     /// on the next sync).
     pub index_warning: Option<String>,
+}
+
+/// A conflict copy VaultDB made: a version kept beside the file it belongs
+/// to (`Name.conflict.<UTC>.md`) rather than lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictCopy {
+    /// Vault-relative.
+    pub path: String,
+    pub holds: Holds,
 }
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -398,6 +408,19 @@ impl Vault {
         })?;
         relocate::recover(self, &lock)?;
         Ok(lock)
+    }
+
+    /// The conflict copies made since the last call (none are lost: every
+    /// copy VaultDB makes is noted, on the thread that made it). Take them
+    /// before a call to start empty, and after it to report them.
+    pub fn take_conflict_copies(&self) -> Vec<ConflictCopy> {
+        vaultdb_write::copies::take()
+            .into_iter()
+            .map(|(p, holds)| ConflictCopy {
+                path: self.rel_of(&p),
+                holds,
+            })
+            .collect()
     }
 
     fn rel_of(&self, p: &Path) -> String {

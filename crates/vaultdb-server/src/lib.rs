@@ -244,7 +244,18 @@ async fn api_call(
             }),
         }
     } else {
-        api.core.call(move |v| ops::dispatch(v, &op, args)).await
+        let (result, copies) = api
+            .core
+            .call(move |v| {
+                v.take_conflict_copies();
+                let r = ops::dispatch(v, &op, args);
+                (r, v.take_conflict_copies())
+            })
+            .await;
+        return match result {
+            Ok(v) => axum::Json(v).into_response(),
+            Err(f) => failure_with(f, copies),
+        };
     };
     match result {
         Ok(v) => axum::Json(v).into_response(),
@@ -320,6 +331,11 @@ pub(crate) async fn off_thread<T: Send + 'static>(
 
 /// An operation's failure as an HTTP response: `{"error": {kind, message}}`.
 pub(crate) fn failure(f: ops::Failure) -> Response {
+    failure_with(f, Vec::new())
+}
+
+/// [`failure`], naming the conflict copies the failed call made.
+pub(crate) fn failure_with(f: ops::Failure, copies: Vec<vaultdb_engine::ConflictCopy>) -> Response {
     let status = match f.kind {
         ops::Kind::BadRequest => StatusCode::BAD_REQUEST,
         ops::Kind::NotFound => StatusCode::NOT_FOUND,
@@ -327,7 +343,7 @@ pub(crate) fn failure(f: ops::Failure) -> Response {
         ops::Kind::Busy => StatusCode::SERVICE_UNAVAILABLE,
         ops::Kind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, axum::Json(serde_json::json!({ "error": f }))).into_response()
+    (status, axum::Json(ops::error_json(&f, copies))).into_response()
 }
 
 /// Is this `Host` or `Origin` value a loopback name (any port)?

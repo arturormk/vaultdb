@@ -266,7 +266,7 @@ pub(crate) async fn create(State(api): State<Api>, headers: HeaderMap, body: Bod
         .await;
     let (dir, lifetime) = match checked {
         Ok(x) => x,
-        Err(e) => return precondition_failure(e),
+        Err(e) => return precondition_failure(e, Vec::new()),
     };
     let mut raw = [0u8; 16];
     if let Err(e) = getrandom::fill(&mut raw) {

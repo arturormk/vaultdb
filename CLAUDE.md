@@ -67,7 +67,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   and must match the views in `src/schema.rs`; bump `schema::VERSION` when
   either changes.
 - `crates/vaultdb-write/`: verified single-file writes (D4 verify-exchange),
-  no-replace creation, conflict copies, the vault write lock, multi-file
+  no-replace creation, conflict copies (each noted for the call that made it,
+  `src/copies.rs`, D36), the vault write lock, multi-file
   transactions with crash recovery (`src/txn.rs`, spike 4).
 - `crates/vaultdb-engine/`: the one API over index and writes that every
   interface uses (C19, D8); path checks for writes live here; moves and

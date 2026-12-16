@@ -79,6 +79,9 @@ pub struct Attached {
     pub mime: Option<String>,
     /// The note that now embeds it: path, new revision, the line written.
     pub embedded: Option<(String, String, usize)>,
+    /// Late writes by other programs to files this replaced, kept as
+    /// conflict copies (vault-relative).
+    pub preserved: Vec<String>,
     pub index_warning: Option<String>,
 }
 
@@ -94,6 +97,9 @@ pub struct Replaced {
     pub previous_kept: String,
     /// Notes that link to or embed the file: they now show the new version.
     pub linked_from: Vec<String>,
+    /// Late writes by other programs to files this replaced, kept as
+    /// conflict copies (vault-relative).
+    pub preserved: Vec<String>,
     pub index_warning: Option<String>,
 }
 
@@ -285,6 +291,7 @@ impl Vault {
             size: bytes.len() as u64,
             mime,
             embedded,
+            preserved,
             index_warning,
         })
     }
@@ -336,6 +343,7 @@ impl Vault {
             mime,
             previous_kept: kept,
             linked_from: self.linked_from(rel),
+            preserved,
             index_warning,
         })
     }
@@ -458,6 +466,7 @@ impl Vault {
             size: staged.size(),
             mime,
             embedded: None,
+            preserved,
             index_warning,
         })
     }
@@ -538,6 +547,7 @@ impl Vault {
             mime,
             previous_kept: kept,
             linked_from: self.linked_from(rel),
+            preserved,
             index_warning,
         })
     }

@@ -123,6 +123,19 @@ A failed operation returns an error object and an HTTP status:
 | 503 | `busy` | The vault write lock was held for more than 10 s by another writer. | Retry later. |
 | 500 | `internal` | An I/O or index failure. | Report it. |
 
+A failed write that kept a version aside says so in `conflict_copies`, so
+that no version is kept where nobody hears of it:
+
+```json
+{"error": {"kind": "conflict", "message": "...",
+           "conflict_copies": [{"path": "Projects/Alpha.conflict.20261216T101500Z.md", "content": "yours"}]}}
+```
+
+`content` is `yours` for what the call tried to write (another program
+saved first, at the last moment), or `other` for another program's version
+that would otherwise have been lost. The field appears only when the call
+made copies. Tell the person: the copy is theirs to merge or delete.
+
 Errors raised before an operation runs return plain text, not this JSON
 shape:
 
@@ -170,7 +183,12 @@ its content. `read_note`, `query` (the `revision` column of `documents` and
   in place, and the write either fails with 409 or succeeds with
   `preserved_external_copy` naming the file that holds the other version
   (`Name.conflict.<UTC time>.md`). Show those to a person.
-  `vault_info.conflict_copies` counts them.
+  `vault_info.conflict_copies` counts them. Every copy VaultDB makes is
+  named by the call that made it: `preserved_external_copy` (or
+  `preserved_external_copies` for `batch`, `move_note`, `delete_note`,
+  `attach_file` and `replace_file`) when the write succeeded, the error's
+  `conflict_copies` when it failed. The only exception is a copy made while
+  recovering from a crash at startup, which the server's log names.
 - To change several notes together, use [`batch`](#batch): every change, or
   none.
 - `create_note`, `attach_file`, `PUT` with `If-None-Match: *` and tus
@@ -919,6 +937,9 @@ everything changes or nothing does.
 - `other_mentions` lists lines that still name the old note in plain text,
   HTML or plugin syntax. They were not changed.
 - `unfixed_links` appears only with `allow_unfixed_links`.
+- `preserved_external_copies` appears when another program saved one of
+  the rewritten notes at the moment of the move: its version is kept in
+  these files.
 
 Without `allow_unfixed_links`, a link that can't be rewritten exactly (an
 escaped link in a quoted property, or a reference-style Markdown link) stops
@@ -938,6 +959,8 @@ the move with a 400 that lists each such link.
 
 `trash_path` is `null` for a permanent delete. Links to a deleted file are
 not changed. `linked_from` lists the notes whose links now point nowhere.
+`preserved_external_copies` appears, as for `move_note`, when another
+program saved at the moment of the delete.
 
 ### Several changes at once
 
@@ -1034,7 +1057,8 @@ refused, because notes are made with `create_note`.
 ```
 
 `embedded` appears only with `embed_in`. Its `revision` is the note's new
-revision.
+revision. `preserved_external_copies` appears when another program saved
+that note at the moment of the embed.
 
 #### `replace_file`
 
@@ -1049,8 +1073,10 @@ revision.
  "previous_version": ".trash/assets/dot.png", "linked_from": ["Home.md"], "warning": null}
 ```
 
-The old version is kept in `.trash/` in the same transaction. To rename or
-move an attachment, use `move_note`. To delete one, use `delete_note`.
+The old version is kept in `.trash/` in the same transaction.
+`preserved_external_copies` appears when another program wrote to the file
+at the moment it was replaced. To rename or move an attachment, use
+`move_note`. To delete one, use `delete_note`.
 
 ## A client in Python
 

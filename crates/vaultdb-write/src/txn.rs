@@ -39,6 +39,7 @@ use serde_json::{Value as Json, json};
 use vaultdb_core::revision;
 
 use crate::VaultLock;
+use crate::copies::Holds;
 use crate::fsx;
 
 /// The new content of a file a transaction writes or creates.
@@ -622,6 +623,7 @@ fn apply(
                 } => {
                     let c = fsx::conflict_path(&join(vault, path));
                     fsx::write_new(&c, bytes, None)?;
+                    crate::copies::note(&c, Holds::Yours);
                     Some(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into())
                 }
                 _ => None,
@@ -673,6 +675,7 @@ fn apply(
         let t = join(vault, &plan.relocated(t));
         if e.kind == "write" && cur_rev(&t)? != e.expected {
             let c = fsx::keep_as_conflict(&t, &join(vault, &plan.relocated(&e.path)))?;
+            crate::copies::note(&c, Holds::Other);
             preserved.push(c.strip_prefix(vault).unwrap_or(&c).to_string_lossy().into());
         } else if t.exists() {
             std::fs::remove_file(&t)?;
@@ -807,6 +810,7 @@ fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
                 } else if t == e.expected {
                     // swapped, then the file changed again: keep the old content
                     let c = fsx::keep_as_conflict(tmp, &abs)?;
+                    crate::copies::note(&c, Holds::Other);
                     unresolved.push(format!(
                         "{}: changed by another program during the change; its \
                          earlier content is kept in {}",
@@ -831,6 +835,7 @@ fn rollback(vault: &Path, plan: &Plan) -> io::Result<Vec<String>> {
                         fsx::rename_noreplace(tmp, &abs)?;
                     } else {
                         let c = fsx::keep_as_conflict(tmp, &abs)?;
+                        crate::copies::note(&c, Holds::Other);
                         unresolved.push(format!(
                             "{}: created again during the change; the deleted \
                              content is kept in {}",
@@ -932,6 +937,7 @@ pub fn recover(vault: &Path, ops_dir: &Path, _lock: &VaultLock) -> io::Result<Re
                 let t = join(vault, &plan.relocated(t));
                 if e.kind == "write" && t.exists() && cur_rev(&t)? != e.expected {
                     let c = fsx::keep_as_conflict(&t, &join(vault, &plan.relocated(&e.path)))?;
+                    crate::copies::note(&c, Holds::Other);
                     out.unresolved.push(format!(
                         "{}: written to by another program while it was replaced; \
                          that write is kept in {}",
@@ -1551,6 +1557,7 @@ mod tests {
         let plan = fixture(&v);
         let vv = v.clone();
         // m.md is written by op 4 and moved by op 5: edit it between the two.
+        crate::copies::take();
         let out = commit_with(&v, &ops, &lock(&ops), &plan, &mut |s| {
             if s == "apply 4" {
                 std::fs::write(vv.join("m.md"), "M theirs\n").unwrap();
@@ -1579,6 +1586,11 @@ mod tests {
                 .any(|(p, c)| p.starts_with("m.conflict.") && c == OLD[4].1),
             "{all:?}"
         );
+        // ...and notes the copy for the call to report.
+        let noted = crate::copies::take();
+        assert_eq!(noted.len(), 1, "{noted:?}");
+        assert!(noted[0].0.to_string_lossy().contains("m.conflict."));
+        assert_eq!(noted[0].1, Holds::Other);
         assert_eq!(files(&v).len(), OLD.len() + 1);
         assert!(!v.join("x").exists());
         std::fs::remove_dir_all(&v).unwrap();

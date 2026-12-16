@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::copies::Holds;
 use crate::fsx;
 use vaultdb_core::revision;
 
@@ -96,7 +97,9 @@ fn replace_with_temp(path: &Path, tmp: &Path, expected: &str, new: &[u8]) -> io:
         let preserved = if revision(&now) == expected {
             None
         } else {
-            Some(fsx::keep_as_conflict(tmp, path)?)
+            let c = fsx::keep_as_conflict(tmp, path)?;
+            crate::copies::note(&c, Holds::Other);
+            Some(c)
         };
         return Ok(Outcome::Committed {
             preserved,
@@ -113,13 +116,15 @@ fn replace_with_temp(path: &Path, tmp: &Path, expected: &str, new: &[u8]) -> io:
             match fsx::rename_noreplace(tmp, path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    fsx::keep_as_conflict(tmp, path)?;
+                    let d = fsx::keep_as_conflict(tmp, path)?;
+                    crate::copies::note(&d, Holds::Other);
                 }
                 Err(e) => return Err(e),
             }
             fsx::fsync_dir(fsx::parent(path))?;
             let c = fsx::conflict_path(path);
             fsx::write_new(&c, new, Some(path))?;
+            crate::copies::note(&c, Holds::Yours);
             return Ok(Outcome::Conflict {
                 current: current_rev(path)?,
                 proposal: Some(c),
@@ -129,6 +134,7 @@ fn replace_with_temp(path: &Path, tmp: &Path, expected: &str, new: &[u8]) -> io:
     }
     fsx::fsync_dir(fsx::parent(path))?;
     let copy = fsx::keep_as_conflict(tmp, path)?;
+    crate::copies::note(&copy, Holds::Yours);
     Ok(Outcome::Conflict {
         current: current_rev(path)?,
         proposal: Some(copy),
@@ -164,6 +170,7 @@ fn checked_rename(path: &Path, tmp: &Path, expected: &str) -> io::Result<Outcome
     } else {
         let c = fsx::conflict_path(path);
         fsx::write_new(&c, &after, Some(path))?;
+        crate::copies::note(&c, Holds::Other);
         Some(c)
     };
     Ok(Outcome::Committed {
@@ -233,6 +240,7 @@ mod tests {
             });
             let p = d.join("a.md");
             std::fs::write(&p, "old\n").unwrap();
+            crate::copies::take();
             inject(Point::BeforeSwap, move |path, _| {
                 if by_rename {
                     let t = path.with_extension("swp");
@@ -254,6 +262,8 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&p).unwrap(), "theirs\n");
             assert_eq!(std::fs::read_to_string(&copy).unwrap(), "mine\n");
             assert_eq!(entries(&d).len(), 2, "{:?}", entries(&d));
+            // Noted for the call to report, as the caller's own content.
+            assert_eq!(crate::copies::take(), [(copy, Holds::Yours)]);
             std::fs::remove_dir_all(&d).unwrap();
         }
     }
@@ -269,6 +279,7 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         // A program that had the old file open writes to it after the swap.
+        crate::copies::take();
         inject(Point::DuringGrace, |_, displaced| {
             std::fs::write(displaced, "late\n").unwrap()
         });
@@ -282,6 +293,7 @@ mod tests {
         };
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine\n");
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "late\n");
+        assert_eq!(crate::copies::take(), [(copy.clone(), Holds::Other)]);
         assert!(
             copy.file_name()
                 .unwrap()

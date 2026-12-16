@@ -6,8 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 use vaultdb_engine::{
-    Attached, BodyEdit, Deleted, Embed, Error, FileRef, GrepOptions, Match, MoveOptions, Moved, Op,
-    Params, Replaced, ScaledImage, Step, Target, Vault, Written, yaml_value,
+    Attached, BodyEdit, ConflictCopy, Deleted, Embed, Error, FileRef, GrepOptions, Holds, Match,
+    MoveOptions, Moved, Op, Params, Replaced, ScaledImage, Step, Target, Vault, Written,
+    yaml_value,
 };
 
 /// Why an operation failed, for the transport to map (HTTP status, MCP error).
@@ -28,6 +29,62 @@ pub struct Failure {
 }
 
 pub type Res<T> = Result<T, Failure>;
+
+/// A conflict copy a call made, as clients see it.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ConflictCopyOut {
+    /// Vault-relative path of the copy (`Name.conflict.<UTC>.md`).
+    pub path: String,
+    /// `yours`: what this call tried to write, kept because it could not be.
+    /// `other`: another program's version, kept so it is not lost.
+    pub content: &'static str,
+}
+
+pub fn conflict_copies_out(copies: Vec<ConflictCopy>) -> Vec<ConflictCopyOut> {
+    copies
+        .into_iter()
+        .map(|c| ConflictCopyOut {
+            path: c.path,
+            content: match c.holds {
+                Holds::Yours => "yours",
+                Holds::Other => "other",
+            },
+        })
+        .collect()
+}
+
+/// A failure as the JSON API sends it: `{"error": {kind, message}}`, with
+/// `conflict_copies` when the failed call kept versions aside.
+pub fn error_json(f: &Failure, copies: Vec<ConflictCopy>) -> Json {
+    let mut e = serde_json::to_value(f).unwrap_or_default();
+    if !copies.is_empty()
+        && let Some(m) = e.as_object_mut()
+    {
+        m.insert(
+            "conflict_copies".into(),
+            serde_json::to_value(conflict_copies_out(copies)).unwrap_or_default(),
+        );
+    }
+    serde_json::json!({ "error": e })
+}
+
+/// The conflict copies a failed call made, as a sentence for its message.
+pub fn conflict_copies_text(copies: &[ConflictCopy]) -> Option<String> {
+    if copies.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = copies
+        .iter()
+        .map(|c| match c.holds {
+            Holds::Yours => format!("{:?} (your content)", c.path),
+            Holds::Other => format!("{:?} (another program's version)", c.path),
+        })
+        .collect();
+    Some(format!(
+        "Versions kept as conflict copies: {}. Tell the user.",
+        list.join(", ")
+    ))
+}
 
 fn bad(message: impl Into<String>) -> Failure {
     Failure {
@@ -977,6 +1034,10 @@ pub struct MoveOut {
     /// syntax: not links, so not changed. Check them; edit with edit_body.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_mentions: Vec<MentionOut>,
+    /// Other programs wrote to files this replaced while it did; their
+    /// versions are kept in these files. Tell the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_external_copies: Vec<String>,
     pub warning: Option<String>,
 }
 
@@ -1023,6 +1084,7 @@ impl From<Moved> for MoveOut {
                     text: x.text,
                 })
                 .collect(),
+            preserved_external_copies: m.preserved,
             warning: m
                 .index_warning
                 .map(|e| format!("moved, but the index was not refreshed: {e}")),
@@ -1049,6 +1111,10 @@ pub struct DeleteOut {
     pub trash_path: Option<String>,
     /// Notes that still link to it: those links now point nowhere.
     pub linked_from: Vec<String>,
+    /// Other programs wrote to files this replaced while it did; their
+    /// versions are kept in these files. Tell the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_external_copies: Vec<String>,
     pub warning: Option<String>,
 }
 
@@ -1067,6 +1133,7 @@ impl From<Deleted> for DeleteOut {
             path: d.path,
             trash_path: d.trash,
             linked_from: d.linked_from,
+            preserved_external_copies: d.preserved,
             warning: d
                 .index_warning
                 .map(|e| format!("deleted, but the index was not refreshed: {e}")),
@@ -1393,6 +1460,10 @@ pub struct AttachOut {
     pub mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedded: Option<EmbeddedOut>,
+    /// Other programs wrote to files this replaced while it did; their
+    /// versions are kept in these files. Tell the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_external_copies: Vec<String>,
     pub warning: Option<String>,
 }
 
@@ -1427,6 +1498,7 @@ impl From<Attached> for AttachOut {
                 revision,
                 line: line as i64,
             }),
+            preserved_external_copies: x.preserved,
             warning: x
                 .index_warning
                 .map(|e| format!("written, but the index was not refreshed: {e}")),
@@ -1457,6 +1529,10 @@ pub struct ReplaceFileOut {
     pub previous_version: String,
     /// Notes that embed or link to the file: they show the new version now.
     pub linked_from: Vec<String>,
+    /// Other programs wrote to files this replaced while it did; their
+    /// versions are kept in these files. Tell the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preserved_external_copies: Vec<String>,
     pub warning: Option<String>,
 }
 
@@ -1476,6 +1552,7 @@ impl From<Replaced> for ReplaceFileOut {
             mime: x.mime,
             previous_version: x.previous_kept,
             linked_from: x.linked_from,
+            preserved_external_copies: x.preserved,
             warning: x
                 .index_warning
                 .map(|e| format!("written, but the index was not refreshed: {e}")),
@@ -1685,3 +1762,47 @@ pub const OPERATIONS: &[&str] = &[
     "attach_file",
     "replace_file",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_name_the_conflict_copies_they_made() {
+        let f = Failure {
+            kind: Kind::Conflict,
+            message: "conflict".into(),
+        };
+        assert_eq!(
+            error_json(&f, Vec::new()),
+            serde_json::json!({"error": {"kind": "conflict", "message": "conflict"}})
+        );
+        let copies = vec![
+            ConflictCopy {
+                path: "a.conflict.20261216T000000Z.md".into(),
+                holds: Holds::Yours,
+            },
+            ConflictCopy {
+                path: "a.conflict.20261216T000000Z-1.md".into(),
+                holds: Holds::Other,
+            },
+        ];
+        assert_eq!(
+            error_json(&f, copies.clone()),
+            serde_json::json!({"error": {
+                "kind": "conflict",
+                "message": "conflict",
+                "conflict_copies": [
+                    {"path": "a.conflict.20261216T000000Z.md", "content": "yours"},
+                    {"path": "a.conflict.20261216T000000Z-1.md", "content": "other"},
+                ],
+            }})
+        );
+        let text = conflict_copies_text(&copies).unwrap();
+        assert!(
+            text.contains("\"a.conflict.20261216T000000Z.md\" (your content)"),
+            "{text}"
+        );
+        assert!(conflict_copies_text(&[]).is_none());
+    }
+}

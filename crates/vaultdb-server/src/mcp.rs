@@ -65,12 +65,24 @@ impl VaultMcp {
         args: A,
         f: fn(&mut vaultdb_engine::Vault, A) -> Res<T>,
     ) -> Result<Json<T>, String> {
-        match self.core.call(move |v| f(v, args)).await {
+        let (result, copies) = self
+            .core
+            .call(move |v| {
+                v.take_conflict_copies();
+                let r = f(v, args);
+                (r, v.take_conflict_copies())
+            })
+            .await;
+        match result {
             Ok(t) => Ok(Json(t)),
             Err(e) => {
                 self.log
                     .line(&format!("[mcp] {tool} failed: {}", e.message));
-                Err(e.message)
+                let mut message = e.message;
+                if let Some(t) = ops::conflict_copies_text(&copies) {
+                    message = format!("{message} {t}");
+                }
+                Err(message)
             }
         }
     }

@@ -68,6 +68,9 @@ pub struct Moved {
     pub unfixed: Vec<String>,
     /// Other mentions of the old name, for the caller to review.
     pub mentions: Vec<Mention>,
+    /// Late writes by other programs to files this replaced, kept as
+    /// conflict copies (vault-relative).
+    pub preserved: Vec<String>,
     pub index_warning: Option<String>,
 }
 
@@ -78,6 +81,9 @@ pub struct Deleted {
     pub trash: Option<String>,
     /// Notes that still link to it (those links are now unresolved).
     pub linked_from: Vec<String>,
+    /// Late writes by other programs to files this replaced, kept as
+    /// conflict copies (vault-relative).
+    pub preserved: Vec<String>,
     pub index_warning: Option<String>,
 }
 
@@ -317,6 +323,7 @@ impl Vault {
             updated,
             unfixed,
             mentions,
+            preserved,
             index_warning,
         })
     }
@@ -407,6 +414,7 @@ impl Vault {
             path: rel.to_string(),
             trash,
             linked_from,
+            preserved,
             index_warning,
         })
     }
