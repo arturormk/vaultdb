@@ -7,7 +7,7 @@
 //! [`VERSION`] or the analyzer changes, the index file is deleted and rebuilt.
 
 /// Bump when the schema or the meaning of any stored value changes.
-pub const VERSION: &str = "4";
+pub const VERSION: &str = "5";
 
 /// Stemmers and their version: a change means different tokens (D3).
 pub fn analyzer_version() -> String {
@@ -54,8 +54,11 @@ CREATE INDEX sections_doc ON sections_t(doc_id);
 
 CREATE TABLE link_rows (id INTEGER PRIMARY KEY, doc_id INTEGER NOT NULL, line INTEGER NOT NULL, kind TEXT NOT NULL,
                         embed INTEGER NOT NULL, target TEXT NOT NULL, subpath TEXT, display TEXT,
-                        external INTEGER NOT NULL, resolved TEXT, status TEXT NOT NULL);
+                        external INTEGER NOT NULL, resolved TEXT, status TEXT NOT NULL,
+                        -- vaultdb_core::link_key: which added or removed paths can change it
+                        target_key TEXT);
 CREATE INDEX link_rows_doc ON link_rows(doc_id);
+CREATE INDEX link_rows_key ON link_rows(target_key);
 CREATE INDEX link_rows_resolved ON link_rows(resolved);
 
 CREATE TABLE tag_rows (doc_id INTEGER NOT NULL, tag TEXT NOT NULL, source TEXT NOT NULL, line INTEGER NOT NULL);

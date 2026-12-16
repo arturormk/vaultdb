@@ -20,12 +20,12 @@ pub mod revision;
 pub mod scan;
 
 pub use body::{Applied, BodyEdit, BodyError, LineRange, Target};
-pub use links::{Resolution, Resolver};
+pub use links::{Resolution, Resolver, link_key, path_keys};
 pub use note::{Link, LinkKind, Note, PropRow, Section, Tag, TagSource, Task, parse_note};
 pub use revision::{file_revision, revision};
 pub use scan::{
     DEFAULT_EXCLUDES, DEFAULT_INCLUDE_HIDDEN, FileEntry, OPS_DIR, Scan, ScanOptions,
-    is_conflict_copy, is_temp, scan,
+    is_conflict_copy, is_temp, scan, stat_file,
 };
 
 #[derive(Debug, thiserror::Error)]

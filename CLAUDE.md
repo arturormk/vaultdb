@@ -59,7 +59,8 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   self-checking body edits (`src/body.rs`), link rewriting for moves
   (`src/relink.rs`).
 - `crates/vaultdb-index/`: the disposable SQLite index in `<vault>/.vaultdb/`
-  (D6): incremental sync, VaultDB SQL (ported from query-lab) with
+  (D6): incremental sync (writes and the watcher sync just the paths they
+  touched, `sync_paths`, D35), VaultDB SQL (ported from query-lab) with
   placeholder values (`src/sql/params.rs`, D26), full-text search (ported
   from fts-lab), the change log with cursors (`src/changes.rs`, D31). A
   rebuild is built beside the live index and copied in (D27). Relations are listed in `src/sql/rewrite.rs` `RELATIONS`

@@ -148,6 +148,10 @@ pub struct Index {
     /// sync uses one only if the file still has that size and mtime, and
     /// forgets them all.
     known: HashMap<String, (u64, i64, String)>,
+    /// Link tables over the paths in `files_t` as of the last sync, with
+    /// the connection's `data_version` then: another connection's change
+    /// to the index makes the next sync build them again.
+    resolver: Option<(Resolver, i64)>,
 }
 
 /// An index being rebuilt beside the live one. Other processes (a server, a
@@ -353,6 +357,7 @@ impl Index {
                 rebuild,
                 syncs: 0,
                 known: HashMap::new(),
+                resolver: None,
             };
             if current {
                 return Ok(index(conn, false, None));
@@ -466,7 +471,6 @@ impl Index {
     /// hashed even when its size and mtime are unchanged.
     pub fn sync(&mut self, full: bool) -> Result<SyncReport> {
         let t0 = Instant::now();
-        let mut known_revs = std::mem::take(&mut self.known);
         let scan = vaultdb_core::scan(&self.root, &self.opts.scan)?;
         let own = self.own_files();
         let files: Vec<FileEntry> = scan
@@ -483,6 +487,7 @@ impl Index {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = data_version(&tx)?;
         let known: HashMap<String, (i64, i64, String)> = {
             let mut st = tx.prepare("SELECT path, size, mtime_ns, revision FROM files_t")?;
             st.query_map([], |r| {
@@ -491,108 +496,141 @@ impl Index {
             .collect::<std::result::Result<_, _>>()?
         };
         let present: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        let paths_changed = files.iter().any(|f| !known.contains_key(&f.path))
-            || known.keys().any(|p| !present.contains(p.as_str()));
-        // The first sync of a new index is the change log's starting point.
-        let baseline = meta(&tx, "last_sync").is_none();
-        let mut seen = changes::Seen::default();
-
-        // Removed files.
+        let mut resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
+        let mut step = Step::new(meta(&tx, "last_sync").is_none());
         for (p, (_, _, rev)) in known.iter().filter(|(p, _)| !present.contains(p.as_str())) {
-            delete_document(&tx, p)?;
-            tx.execute("DELETE FROM files_t WHERE path = ?1", [p])?;
-            report.removed += 1;
-            seen.removed.push((p.clone(), rev.clone()));
+            step.remove(&tx, p, rev)?;
         }
-
-        let resolver = Resolver::new(files.iter().map(|f| f.path.as_str()));
-        let mut reindexed: HashSet<String> = HashSet::new();
+        step.added = files
+            .iter()
+            .filter(|f| !known.contains_key(&f.path))
+            .map(|f| f.path.clone())
+            .collect();
         for f in &files {
-            let old = known.get(&f.path);
-            if !full
-                && old
-                    .is_some_and(|(size, mtime, _)| *size == f.size as i64 && *mtime == f.mtime_ns)
-            {
-                continue;
-            }
-            let abs = self.root.join(&f.path);
-            let doc = f.is_markdown() && !is_conflict_copy(&f.path);
-            // Markdown is read whole (it is parsed anyway); other files streamed.
-            let (rev, content) = if doc {
-                match std::fs::read(&abs) {
-                    Ok(bytes) => (revision(&bytes), Some(bytes)),
-                    Err(e) => {
-                        report.errors.push(format!("{}: {e}", f.path));
-                        continue;
-                    }
-                }
-            } else if let Some((_, _, r)) = known_revs
-                .remove(&f.path)
-                .filter(|(size, mtime, _)| *size == f.size && *mtime == f.mtime_ns)
-            {
-                (r, None)
-            } else {
-                match vaultdb_core::file_revision(&abs) {
-                    Ok(r) => (r, None),
-                    Err(e) => {
-                        report.errors.push(e.to_string());
-                        continue;
-                    }
-                }
-            };
-            let (folder, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
-            let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_lowercase();
-            tx.execute(
-                "INSERT INTO files_t VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(path) DO UPDATE SET size = ?5, mtime_ns = ?6, revision = ?7",
-                params![f.path, folder, name, ext, f.size as i64, f.mtime_ns, rev],
+            step.file(
+                &tx,
+                &self.root,
+                f,
+                known.get(&f.path),
+                full,
+                &mut self.known,
+                &resolver,
+                &mut report,
             )?;
-            if old.is_some_and(|(_, _, r)| *r == rev) {
-                report.touched += 1;
-                continue;
-            }
-            match old {
-                Some((_, _, before)) => {
-                    report.updated += 1;
-                    seen.modified
-                        .push((f.path.clone(), before.clone(), rev.clone()));
-                }
-                None => {
-                    report.added += 1;
-                    seen.created.push((f.path.clone(), rev.clone()));
-                }
-            }
-            if let Some(bytes) = content {
-                let text = String::from_utf8_lossy(&bytes);
-                index_document(&tx, &f.path, folder, name, &text, &resolver)?;
-                reindexed.insert(f.path.clone());
-            }
         }
-
-        // Adding, removing or renaming a file can change how any link resolves.
-        if paths_changed {
-            resolve_links(&tx, &resolver, &reindexed)?;
-        }
-        changes::record(&tx, seen, baseline)?;
-        tx.execute(
-            "INSERT INTO meta VALUES ('last_sync', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [],
-        )?;
+        self.known.clear();
+        step.finish(&tx, &mut resolver, &mut report)?;
         report.files = files.len();
         report.documents = tx.query_row("SELECT count(*) FROM documents_t", [], |r| {
             r.get::<_, i64>(0)
         })? as usize;
         tx.commit()?;
         self.syncs += 1;
+        self.resolver = Some((resolver, version));
         if self.rebuild.is_some() {
             self.finish_rebuild()?;
+            self.resolver = None;
             // Others may have indexed newer changes into the live file
             // while this was built; catch up with them.
             let again = self.sync(false)?;
             report.errors.extend(again.errors);
             report.documents = again.documents;
         }
+        report.elapsed_ms = t0.elapsed().as_millis();
+        Ok(report)
+    }
+
+    /// Bring just these files (vault-relative) up to date: what a write
+    /// changed, without walking the vault. A path that is no longer a file
+    /// of the vault is removed from the index. Links elsewhere are
+    /// re-resolved only when they could name a path added or removed.
+    /// `files`, `documents` and `dirs` of the report are left empty. Falls
+    /// back to [`Index::sync`] while the index is new or being rebuilt.
+    pub fn sync_paths<S: AsRef<str>>(&mut self, paths: &[S]) -> Result<SyncReport> {
+        if self.rebuild.is_some() || meta(&self.conn, "last_sync").is_none() {
+            return self.sync(false);
+        }
+        let t0 = Instant::now();
+        let own = self.own_files();
+        let mut report = SyncReport::default();
+        let mut entries: Vec<(String, Option<FileEntry>)> = Vec::new();
+        let mut seen_paths = HashSet::new();
+        for p in paths {
+            let p = p.as_ref();
+            if !seen_paths.insert(p) {
+                continue;
+            }
+            let e = if own.contains(p) {
+                None
+            } else {
+                vaultdb_core::stat_file(&self.root, p, &self.opts.scan).map_err(|e| {
+                    vaultdb_core::Error::Io {
+                        path: p.to_string(),
+                        source: e,
+                    }
+                })?
+            };
+            entries.push((p.to_string(), e));
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = data_version(&tx)?;
+        let mut resolver = match self.resolver.take() {
+            Some((r, v)) if v == version => r,
+            // Another connection changed the index: read the paths again.
+            _ => {
+                let mut st = tx.prepare("SELECT path FROM files_t ORDER BY path")?;
+                let paths: Vec<String> = st
+                    .query_map([], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                Resolver::new(paths.iter().map(String::as_str))
+            }
+        };
+        let mut step = Step::new(false);
+        let mut old: HashMap<String, (i64, i64, String)> = HashMap::new();
+        {
+            let mut st =
+                tx.prepare_cached("SELECT size, mtime_ns, revision FROM files_t WHERE path = ?1")?;
+            for (p, e) in &entries {
+                let row: Option<(i64, i64, String)> = st
+                    .query_row([p], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                match (row, e) {
+                    (Some((_, _, rev)), None) => step.remove(&tx, p, &rev)?,
+                    (None, Some(_)) => step.added.push(p.clone()),
+                    (Some(r), Some(_)) => {
+                        old.insert(p.clone(), r);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for p in step.removed_paths() {
+            resolver.remove(&p);
+        }
+        for p in &step.added {
+            resolver.add(p);
+        }
+        for (p, e) in &entries {
+            if let Some(f) = e {
+                step.file(
+                    &tx,
+                    &self.root,
+                    f,
+                    old.get(p),
+                    false,
+                    &mut self.known,
+                    &resolver,
+                    &mut report,
+                )?;
+            }
+        }
+        step.finish(&tx, &mut resolver, &mut report)?;
+        tx.commit()?;
+        self.syncs += 1;
+        self.resolver = Some((resolver, version));
         report.elapsed_ms = t0.elapsed().as_millis();
         Ok(report)
     }
@@ -858,8 +896,8 @@ fn index_document(
             fts.execute(params![tx.last_insert_rowid(), s.heading, s.text])?;
         }
         let mut st = tx.prepare_cached(
-            "INSERT INTO link_rows (doc_id, line, kind, embed, target, subpath, display, external, resolved, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO link_rows (doc_id, line, kind, embed, target, subpath, display, external, resolved, status, target_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         for l in &note.links {
             let res = resolver.resolve(path, l);
@@ -873,7 +911,8 @@ fn index_document(
                 l.display,
                 l.external,
                 res.path(),
-                res.status()
+                res.status(),
+                vaultdb_core::link_key(path, l)
             ])?;
         }
         let mut st = tx.prepare_cached("INSERT INTO tag_rows VALUES (?1, ?2, ?3, ?4)")?;
@@ -897,31 +936,208 @@ fn index_document(
 }
 
 /// id, source path, kind, target, subpath, embed, external
-type LinkRow = (i64, String, String, String, Option<String>, bool, bool);
+/// The connection's `PRAGMA data_version`: it changes when another
+/// connection commits to the index.
+fn data_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
 
-/// Re-resolve the links of every document not just indexed.
-fn resolve_links(tx: &Connection, resolver: &Resolver, fresh: &HashSet<String>) -> Result<()> {
-    let rows: Vec<LinkRow> = {
-        let mut st = tx.prepare(
-            "SELECT l.id, d.path, l.kind, l.target, l.subpath, l.embed, l.external
-             FROM link_rows l JOIN documents_t d ON d.id = l.doc_id",
+/// What one sync does to the index, shared by [`Index::sync`] and
+/// [`Index::sync_paths`].
+struct Step {
+    seen: changes::Seen,
+    baseline: bool,
+    /// Paths new to the index.
+    added: Vec<String>,
+    /// Documents indexed in this sync: their links are already resolved.
+    reindexed: HashSet<String>,
+}
+
+impl Step {
+    fn new(baseline: bool) -> Self {
+        Step {
+            seen: changes::Seen::default(),
+            baseline,
+            added: Vec::new(),
+            reindexed: HashSet::new(),
+        }
+    }
+
+    fn removed_paths(&self) -> Vec<String> {
+        self.seen.removed.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// A file that is gone.
+    fn remove(&mut self, tx: &Connection, path: &str, rev: &str) -> Result<()> {
+        delete_document(tx, path)?;
+        tx.execute("DELETE FROM files_t WHERE path = ?1", [path])?;
+        self.seen.removed.push((path.to_string(), rev.to_string()));
+        Ok(())
+    }
+
+    /// A file that is there: index it unless its size and mtime say it is
+    /// unchanged (with `full`, always read it).
+    #[allow(clippy::too_many_arguments)]
+    fn file(
+        &mut self,
+        tx: &Connection,
+        root: &Path,
+        f: &FileEntry,
+        old: Option<&(i64, i64, String)>,
+        full: bool,
+        known_revs: &mut HashMap<String, (u64, i64, String)>,
+        resolver: &Resolver,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        if !full
+            && old.is_some_and(|(size, mtime, _)| *size == f.size as i64 && *mtime == f.mtime_ns)
+        {
+            return Ok(());
+        }
+        let abs = root.join(&f.path);
+        let doc = f.is_markdown() && !is_conflict_copy(&f.path);
+        // Markdown is read whole (it is parsed anyway); other files streamed.
+        let (rev, content) = if doc {
+            match std::fs::read(&abs) {
+                Ok(bytes) => (revision(&bytes), Some(bytes)),
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", f.path));
+                    return Ok(());
+                }
+            }
+        } else if let Some((_, _, r)) = known_revs
+            .remove(&f.path)
+            .filter(|(size, mtime, _)| *size == f.size && *mtime == f.mtime_ns)
+        {
+            (r, None)
+        } else {
+            match vaultdb_core::file_revision(&abs) {
+                Ok(r) => (r, None),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    return Ok(());
+                }
+            }
+        };
+        let (folder, name) = f.path.rsplit_once('/').unwrap_or(("", &f.path));
+        let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_lowercase();
+        tx.execute(
+            "INSERT INTO files_t VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET size = ?5, mtime_ns = ?6, revision = ?7",
+            params![f.path, folder, name, ext, f.size as i64, f.mtime_ns, rev],
         )?;
-        st.query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })?
-        .collect::<std::result::Result<_, _>>()?
+        if old.is_some_and(|(_, _, r)| *r == rev) {
+            report.touched += 1;
+            return Ok(());
+        }
+        match old {
+            Some((_, _, before)) => {
+                report.updated += 1;
+                self.seen
+                    .modified
+                    .push((f.path.clone(), before.clone(), rev.clone()));
+            }
+            None => {
+                report.added += 1;
+                self.seen.created.push((f.path.clone(), rev.clone()));
+            }
+        }
+        if let Some(bytes) = content {
+            let text = String::from_utf8_lossy(&bytes);
+            index_document(tx, &f.path, folder, name, &text, resolver)?;
+            self.reindexed.insert(f.path.clone());
+        }
+        Ok(())
+    }
+
+    /// Re-resolve links that may name a path added or removed, record the
+    /// changes, and stamp the sync.
+    fn finish(
+        self,
+        tx: &Connection,
+        resolver: &mut Resolver,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        report.removed += self.seen.removed.len();
+        let mut keys: HashSet<String> = HashSet::new();
+        for p in self
+            .added
+            .iter()
+            .chain(self.seen.removed.iter().map(|(p, _)| p))
+        {
+            keys.extend(vaultdb_core::path_keys(p));
+        }
+        if !keys.is_empty() {
+            resolve_links(tx, resolver, &self.reindexed, &keys)?;
+        }
+        changes::record(tx, self.seen, self.baseline)?;
+        tx.execute(
+            "INSERT INTO meta VALUES ('last_sync', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    }
+}
+
+type LinkRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    bool,
+    Option<String>,
+    String,
+);
+
+/// Above this many keys, every link is checked rather than looked up by key.
+const KEYED_LINKS_MAX: usize = 500;
+
+/// Re-resolve the links, outside the documents just indexed, that may name
+/// a path with one of `keys` (a link can only resolve to a path with its
+/// key, `vaultdb_core::link_key`), writing only those whose resolution
+/// changed.
+fn resolve_links(
+    tx: &Connection,
+    resolver: &Resolver,
+    fresh: &HashSet<String>,
+    keys: &HashSet<String>,
+) -> Result<()> {
+    let select = "SELECT l.id, d.path, l.kind, l.target, l.subpath, l.embed, l.external,
+                         l.resolved, l.status
+                  FROM link_rows l JOIN documents_t d ON d.id = l.doc_id";
+    let row = |r: &rusqlite::Row| -> rusqlite::Result<LinkRow> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+        ))
+    };
+    let rows: Vec<LinkRow> = if keys.len() > KEYED_LINKS_MAX {
+        tx.prepare(select)?
+            .query_map([], row)?
+            .collect::<std::result::Result<_, _>>()?
+    } else {
+        let mut st = tx.prepare_cached(&format!("{select} WHERE l.target_key = ?1"))?;
+        let mut rows = Vec::new();
+        for k in keys {
+            for r in st.query_map([k], row)? {
+                rows.push(r?);
+            }
+        }
+        rows
     };
     let mut up =
         tx.prepare_cached("UPDATE link_rows SET resolved = ?2, status = ?3 WHERE id = ?1")?;
-    for (id, path, kind, target, subpath, embed, external) in rows {
+    for (id, path, kind, target, subpath, embed, external, resolved, status) in rows {
         if fresh.contains(&path) {
             continue;
         }
@@ -941,6 +1157,9 @@ fn resolve_links(tx: &Connection, resolver: &Resolver, fresh: &HashSet<String>) 
             span: 0..0,
         };
         let res = resolver.resolve(&path, &link);
+        if res.path() == resolved.as_deref() && res.status() == status {
+            continue;
+        }
         up.execute(params![id, res.path(), res.status()])?;
     }
     Ok(())

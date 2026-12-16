@@ -276,9 +276,9 @@ impl Vault {
                 content: applied.content.into_bytes().into(),
             });
         }
-        self.commit(&lock, &ops)?;
+        let preserved = self.commit(&lock, &ops)?;
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         Ok(Attached {
             path: rel.to_string(),
             revision: vaultdb_core::revision(bytes),
@@ -325,9 +325,9 @@ impl Vault {
                 content: bytes.to_vec().into(),
             },
         ];
-        self.commit(&lock, &ops)?;
+        let preserved = self.commit(&lock, &ops)?;
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         Ok(Replaced {
             path: rel.to_string(),
             revision: new_rev,
@@ -447,11 +447,11 @@ impl Vault {
             path: rel.to_string(),
             content: Content::Staged(staged.0.clone()),
         }];
-        self.commit(&lock, &ops)?;
+        let preserved = self.commit(&lock, &ops)?;
         // Known: the index need not read the file again (it may be GBs).
         let _ = self.index.know_revision(rel, staged.revision());
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         Ok(Attached {
             path: rel.to_string(),
             revision: staged.revision().to_string(),
@@ -525,11 +525,11 @@ impl Vault {
         ];
         let done = self.commit(&lock, &ops);
         let _ = std::fs::remove_file(&old);
-        done?;
+        let preserved = done?;
         let _ = self.index.know_revision(rel, staged.revision());
         let _ = self.index.know_revision(&kept, &current);
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         Ok(Replaced {
             path: rel.to_string(),
             revision: staged.revision().to_string(),

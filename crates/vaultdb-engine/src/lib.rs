@@ -225,6 +225,12 @@ impl Vault {
         Ok(report)
     }
 
+    /// Bring just these files (vault-relative) up to date, without walking
+    /// the vault: see [`Index::sync_paths`].
+    pub fn sync_paths<S: AsRef<str>>(&mut self, paths: &[S]) -> Result<SyncReport> {
+        Ok(self.index.sync_paths(paths)?)
+    }
+
     pub fn query(&self, sql: &str, limit: usize) -> Result<QueryResult> {
         Ok(self.index.query(sql, limit)?)
     }
@@ -566,8 +572,8 @@ impl Vault {
             Outcome::Conflict { current, proposal } => {
                 let proposal = proposal.map(|p| self.rel_of(&p));
                 // A conflict copy is a new file: let the index see it.
-                if proposal.is_some() {
-                    let _ = self.index.sync(false);
+                if let Some(p) = &proposal {
+                    let _ = self.index.sync_paths(&[p]);
                 }
                 Err(Error::Conflict {
                     path: rel.into(),
@@ -588,7 +594,9 @@ impl Vault {
         preserved: Option<String>,
         fallback: bool,
     ) -> Written {
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let mut paths = vec![rel];
+        paths.extend(preserved.as_deref());
+        let index_warning = self.index.sync_paths(&paths).err().map(|e| e.to_string());
         Written {
             path: rel.into(),
             revision,

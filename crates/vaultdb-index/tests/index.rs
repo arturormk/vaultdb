@@ -1393,3 +1393,123 @@ fn known_revisions_spare_reading_large_files() {
         json!(format!("blake3:{}", blake3_hex(b"c")))
     );
 }
+
+/// `sync_paths` after each change gives the same index as building it from
+/// scratch: random notes created, rewritten and deleted, with links of every
+/// kind between names that collide, and now and then a change indexed by
+/// another `Index` on the same file (as the CLI does beside a server).
+#[test]
+fn sync_paths_matches_a_fresh_index() {
+    let v = Vault::new("links-vault", "sync-paths");
+    let mut ix = v.open();
+    ix.sync(false).unwrap();
+    let other_dir =
+        std::env::temp_dir().join(format!("vaultdb-index-sp-other-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&other_dir);
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let mut seed: u64 = 0x5eed;
+    let mut rnd = move |n: usize| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 33) as usize) % n
+    };
+    let names = [
+        "Plan", "Alpha", "Beta", "Ana", "Home", "New", "new", "Plan.md",
+    ];
+    let folders = ["", "Projects/", "Archive/", "X/Y/", "People/"];
+    let targets = [
+        "[[Plan]]",
+        "[[Projects/Plan]]",
+        "[[new]]",
+        "[[New.md]]",
+        "[[Y/New]]",
+        "[[Plan.md]]",
+        "[Plan](Plan.md)",
+        "[up](../Archive/Plan.md)",
+        "[here](./Beta.md)",
+        "[root](/Home.md)",
+        "[dot](.)",
+        "[up](..)",
+        "![[pic.png]]",
+        "[[Ana#Intro]]",
+        "[ext](https://x.org/Plan)",
+    ];
+    let mut mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+    let mut touch = |p: &Path| {
+        mtime += std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    };
+    let dump = |ix: &Index| {
+        [
+            "SELECT path, revision FROM files ORDER BY path",
+            "SELECT path, line, kind, target, resolved, status FROM links ORDER BY path, line, target",
+            "SELECT path, key, idx, value FROM properties ORDER BY path, key, idx",
+            "SELECT path, tag FROM tags ORDER BY path, tag",
+        ]
+        .iter()
+        .map(|sql| q(ix, sql))
+        .collect::<Vec<_>>()
+    };
+    for round in 0..60 {
+        let rel = format!("{}{}", folders[rnd(folders.len())], names[rnd(names.len())]);
+        let rel = if rel.ends_with(".md") {
+            rel
+        } else {
+            format!("{rel}.md")
+        };
+        let rel = if rnd(8) == 0 {
+            rel.replace(".md", ".png").replace("Plan", "pic")
+        } else {
+            rel
+        };
+        let p = v.0.join(&rel);
+        let mut touched = vec![rel.clone()];
+        if p.exists() && rnd(3) == 0 {
+            std::fs::remove_file(&p).unwrap();
+        } else {
+            let links: Vec<&str> = (0..rnd(4)).map(|_| targets[rnd(targets.len())]).collect();
+            v.write(
+                &rel,
+                &format!(
+                    "---\nn: {round}\ntags: [t{}]\n---\n{}\n",
+                    rnd(3),
+                    links.join(" ")
+                ),
+            );
+            touch(&p);
+        }
+        if rnd(10) == 0 {
+            // Also a path that is not part of the vault, and one that is gone.
+            touched.push(".obsidian/x.md".into());
+            touched.push("No/such.md".into());
+        }
+        if rnd(6) == 0 {
+            // Indexed by someone else: this `Index` must notice.
+            Index::open(&v.0, Options::default())
+                .unwrap()
+                .sync(false)
+                .unwrap();
+        } else {
+            ix.sync_paths(&touched).unwrap();
+        }
+        let mut fresh = Index::open(
+            &v.0,
+            Options {
+                index_path: Some(other_dir.join(format!("{round}.sqlite"))),
+                rebuild: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fresh.sync(false).unwrap();
+        assert_eq!(dump(&ix), dump(&fresh), "round {round}: {rel}");
+    }
+    std::fs::remove_dir_all(&other_dir).unwrap();
+}

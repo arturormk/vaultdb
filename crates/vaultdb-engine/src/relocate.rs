@@ -305,9 +305,9 @@ impl Vault {
                 to: to.clone(),
             },
         });
-        self.commit(&lock, &ops)?;
+        let preserved = self.commit(&lock, &ops)?;
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         let mentions = self.mentions(from, &to, is_dir);
         Ok(Moved {
             from: from.to_string(),
@@ -387,7 +387,7 @@ impl Vault {
             },
             (None, None) => unreachable!("permanent folder deletes are refused above"),
         };
-        self.commit(&lock, &[op])?;
+        let preserved = self.commit(&lock, std::slice::from_ref(&op))?;
         drop(lock);
         // Notes that stay and link to what was deleted (read before the
         // index catches up with the delete).
@@ -402,7 +402,7 @@ impl Vault {
             .collect();
         linked_from.sort();
         linked_from.dedup();
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&[op], &preserved);
         Ok(Deleted {
             path: rel.to_string(),
             trash,
@@ -446,6 +446,25 @@ impl Vault {
             })
             .find(|p| !self.root.join(p).exists())
             .ok_or_else(|| Error::AlreadyExists(rel.to_string()))
+    }
+
+    /// Bring the index up to date with what `ops` changed, plus the conflict
+    /// copies `preserved` that the commit made; the index's error, if any,
+    /// as text. Only those paths are read (a folder move syncs the vault).
+    pub(crate) fn sync_ops(&mut self, ops: &[TxnOp], preserved: &[String]) -> Option<String> {
+        let mut paths: Vec<&str> = preserved.iter().map(String::as_str).collect();
+        for op in ops {
+            match op {
+                TxnOp::Write { path, .. }
+                | TxnOp::Create { path, .. }
+                | TxnOp::Delete { path, .. } => paths.push(path),
+                TxnOp::Move { from, to, .. } => paths.extend([from.as_str(), to.as_str()]),
+                TxnOp::MoveDir { .. } => {
+                    return self.index.sync(false).err().map(|e| e.to_string());
+                }
+            }
+        }
+        self.index.sync_paths(&paths).err().map(|e| e.to_string())
     }
 
     /// Commit `ops` as one transaction. Returns the conflict copies of late

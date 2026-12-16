@@ -105,6 +105,53 @@ pub fn is_temp(name: &str) -> bool {
     name.starts_with(".vaultdb-") && name.ends_with(".tmp")
 }
 
+/// One file, as [`scan`] would list it: `None` when `rel` is not a file
+/// [`scan`] lists (missing, in a folder that is not part of the vault,
+/// reached through a symbolic link, a symbolic link itself, or a temporary
+/// file).
+pub fn stat_file(root: &Path, rel: &str, opts: &ScanOptions) -> std::io::Result<Option<FileEntry>> {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if rel.is_empty() || is_temp(name) || !opts.includes_path(rel) {
+        return Ok(None);
+    }
+    let mut at = root.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if matches!(*part, "" | "." | "..") {
+            return Ok(None);
+        }
+        at.push(part);
+        let md = match std::fs::symlink_metadata(&at) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(20) => return Ok(None), // ENOTDIR
+            Err(e) => return Err(e),
+        };
+        let last = i + 1 == parts.len();
+        let ok = if last {
+            md.file_type().is_file()
+        } else {
+            md.file_type().is_dir()
+        };
+        if !ok {
+            return Ok(None);
+        }
+        if last {
+            let mtime_ns = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos() as i64);
+            return Ok(Some(FileEntry {
+                path: rel.to_string(),
+                size: md.len(),
+                mtime_ns,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// List every file under `root`. Symbolic links are not followed.
 pub fn scan(root: &Path, opts: &ScanOptions) -> Result<Scan> {
     if !root.is_dir() {
@@ -254,5 +301,57 @@ mod tests {
         ));
         assert!(!is_conflict_copy("Notes/Conflict resolution.md"));
         assert!(!is_conflict_copy("Notes/conflict.md"));
+    }
+
+    /// `stat_file` agrees with `scan` on every path, listed or not.
+    #[test]
+    fn stat_file_agrees_with_scan() {
+        let root = std::env::temp_dir().join(format!("vaultdb-stat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in [
+            "Note.md",
+            "A/B/deep.md",
+            ".agents/AGENTS.md",
+            ".obsidian/app.json",
+            "node_modules/x.md",
+            "A/.vaultdb-1-2.tmp",
+            ".vaultdb/index.sqlite",
+        ] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, f).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("A"), root.join("L")).unwrap();
+            std::os::unix::fs::symlink(root.join("Note.md"), root.join("link.md")).unwrap();
+        }
+        let opts = ScanOptions::default();
+        let listed = scan(&root, &opts).unwrap().files;
+        for f in &listed {
+            assert_eq!(stat_file(&root, &f.path, &opts).unwrap().as_ref(), Some(f));
+        }
+        for rel in [
+            ".agents/AGENTS.md",
+            ".obsidian/app.json",
+            "node_modules/x.md",
+            "A/.vaultdb-1-2.tmp",
+            ".vaultdb/index.sqlite",
+            "L/B/deep.md",
+            "link.md",
+            "A",
+            "Note.md/x",
+            "missing.md",
+            "A/../Note.md",
+            "",
+        ] {
+            let want = listed.iter().find(|f| f.path == rel);
+            assert_eq!(
+                stat_file(&root, rel, &opts).unwrap().as_ref(),
+                want,
+                "{rel}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

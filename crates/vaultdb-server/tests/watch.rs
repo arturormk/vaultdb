@@ -142,6 +142,24 @@ fn external_changes_reach_the_index() {
         json!([["Moved/Deep/Later.md"]]),
     );
 
+    // A note moved to another folder, then a whole folder deleted.
+    std::fs::rename(
+        dir.join("Moved/Deep/Later.md"),
+        dir.join("Projects/Later.md"),
+    )
+    .unwrap();
+    eventually(
+        &h,
+        "SELECT path FROM documents WHERE basename = 'Later'",
+        json!([["Projects/Later.md"]]),
+    );
+    std::fs::remove_dir_all(dir.join("Moved")).unwrap();
+    eventually(
+        &h,
+        "SELECT count(*) FROM files WHERE path LIKE 'Moved/%'",
+        json!([[0]]),
+    );
+
     // Hidden folders that are not included are not watched nor indexed.
     std::fs::create_dir_all(dir.join(".cache")).unwrap();
     std::fs::write(dir.join(".cache/x.md"), "hidden\n").unwrap();

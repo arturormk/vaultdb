@@ -7,6 +7,11 @@
 //!   `Folder/Name(.md)`; `[[]]`/`[[#heading]]` is the note itself;
 //! - Markdown links: relative to the note's folder (or the vault root with a
 //!   leading `/`); if that fails and the target has no `/`, by name.
+//!
+//! A link can only resolve to a path whose name, or name without `.md`, is
+//! the link's key ([`link_key`], [`path_keys`]): adding or removing a path
+//! changes only the links with one of its keys, so an index re-resolves
+//! just those.
 
 use std::collections::HashMap;
 
@@ -39,7 +44,9 @@ impl Resolution {
 
 /// Lookup tables over every file path of the vault.
 pub struct Resolver {
-    by_path: HashMap<String, String>,
+    /// Lowercased path → the paths with it (several only when they differ
+    /// just in case; the last in sorted order is the one found).
+    by_path: HashMap<String, Vec<String>>,
     by_name: HashMap<String, Vec<String>>,
 }
 
@@ -62,26 +69,91 @@ fn normalize(path: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
+/// The keys under which a link can find `path`: its name, and its name
+/// without `.md`, lowercased.
+pub fn path_keys(path: &str) -> Vec<String> {
+    let name = name_of(path).to_lowercase();
+    match name.strip_suffix(".md") {
+        Some(stem) => vec![stem.to_string(), name.clone()],
+        None => vec![name],
+    }
+}
+
+/// The key a link looks paths up by: it can only resolve to a path with
+/// this key among its [`path_keys`]. `None` for links that never resolve to
+/// another file (external, or to the note itself).
+pub fn link_key(source: &str, link: &Link) -> Option<String> {
+    if link.external || link.target.is_empty() {
+        return None;
+    }
+    let t = link.target.trim_start_matches('/').to_lowercase();
+    if link.kind == LinkKind::Markdown {
+        let folder = source.rsplit_once('/').map_or("", |(f, _)| f);
+        let joined = if link.target.starts_with('/') {
+            link.target.to_lowercase()
+        } else {
+            format!("{folder}/{}", link.target).to_lowercase()
+        };
+        // Found by the normalized path; else, without a `/`, by the name
+        // itself, which is the same name (a target `.` or `..` names no file).
+        if let Some(n) = normalize(&joined) {
+            return Some(name_of(&n).to_string());
+        }
+    }
+    Some(name_of(&t).to_string())
+}
+
+fn insert_sorted(v: &mut Vec<String>, p: &str) {
+    if let Err(i) = v.binary_search_by(|x| x.as_str().cmp(p)) {
+        v.insert(i, p.to_string());
+    }
+}
+
+fn remove_from(map: &mut HashMap<String, Vec<String>>, key: &str, p: &str) {
+    if let Some(v) = map.get_mut(key) {
+        v.retain(|x| x != p);
+        if v.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
 impl Resolver {
     pub fn new<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut by_path = HashMap::new();
-        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut r = Resolver {
+            by_path: HashMap::new(),
+            by_name: HashMap::new(),
+        };
         for p in paths {
-            by_path.insert(p.to_lowercase(), p.to_string());
-            let name = name_of(p).to_lowercase();
-            if let Some(stem) = name.strip_suffix(".md") {
-                by_name
-                    .entry(stem.to_string())
-                    .or_default()
-                    .push(p.to_string());
+            r.by_path
+                .entry(p.to_lowercase())
+                .or_default()
+                .push(p.to_string());
+            for k in path_keys(p) {
+                r.by_name.entry(k).or_default().push(p.to_string());
             }
-            by_name.entry(name).or_default().push(p.to_string());
         }
-        for v in by_name.values_mut() {
+        for v in r.by_path.values_mut().chain(r.by_name.values_mut()) {
             v.sort();
             v.dedup();
         }
-        Resolver { by_path, by_name }
+        r
+    }
+
+    /// Add a path to the tables (no effect if it is there).
+    pub fn add(&mut self, p: &str) {
+        insert_sorted(self.by_path.entry(p.to_lowercase()).or_default(), p);
+        for k in path_keys(p) {
+            insert_sorted(self.by_name.entry(k).or_default(), p);
+        }
+    }
+
+    /// Remove a path from the tables (no effect if it is not there).
+    pub fn remove(&mut self, p: &str) {
+        remove_from(&mut self.by_path, &p.to_lowercase(), p);
+        for k in path_keys(p) {
+            remove_from(&mut self.by_name, &k, p);
+        }
     }
 
     fn exact(&self, p: &str) -> Option<&String> {
@@ -89,6 +161,7 @@ impl Resolver {
         self.by_path
             .get(&p)
             .or_else(|| self.by_path.get(&format!("{p}.md")))
+            .and_then(|v| v.last())
     }
 
     fn pick(found: Vec<String>) -> Resolution {
@@ -201,5 +274,109 @@ mod tests {
         );
         assert_eq!(m("Unique.md"), Resolution::Resolved("B/Unique.md".into()));
         assert_eq!(m("../../outside.md"), Resolution::Unresolved);
+    }
+
+    /// Every link kind and shape against paths that collide by name, case
+    /// and suffix: adding or removing a path gives the same tables as
+    /// building them again, and changes only links with one of its keys.
+    #[test]
+    fn incremental_tables_and_keys() {
+        let paths = [
+            "A/Note.md",
+            "B/Note.md",
+            "B/note.md",
+            "Note.md",
+            "Note",
+            "C/Note.md.md",
+            "img/pic.png",
+            "C/D/Other.md",
+            "x.md",
+            "x/y.md",
+            "x/y/z.md",
+        ];
+        let targets = [
+            "Note",
+            "note.md",
+            "A/Note",
+            "/A/Note.md",
+            "B/note",
+            "Note.md",
+            "pic.png",
+            "C/pic.png",
+            "../C/pic.png",
+            "./Other",
+            "D/Other",
+            "Other",
+            "z",
+            "y/z",
+            "x/y/z.md",
+            "../x/y/z",
+            ".",
+            "..",
+            "C/..",
+            "Note.md.md",
+            "nothing",
+        ];
+        let sources = ["Note.md", "A/Note.md", "C/D/Other.md", "x/y/z.md", "Top.md"];
+        let kinds = [LinkKind::Wikilink, LinkKind::Property, LinkKind::Markdown];
+        let resolve_all = |r: &Resolver| -> Vec<Resolution> {
+            let mut out = Vec::new();
+            for s in sources {
+                for k in kinds {
+                    for t in targets {
+                        out.push(r.resolve(s, &link(k, t)));
+                    }
+                }
+            }
+            out
+        };
+        let keys_all = || -> Vec<Option<String>> {
+            let mut out = Vec::new();
+            for s in sources {
+                for k in kinds {
+                    for t in targets {
+                        out.push(link_key(s, &link(k, t)));
+                    }
+                }
+            }
+            out
+        };
+        let keys = keys_all();
+        // Subsets of the paths (one in 7, so the test stays quick), each
+        // with every path added or removed.
+        for mask in (0u32..(1 << paths.len())).step_by(7) {
+            let set: Vec<&str> = (0..paths.len())
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| paths[i])
+                .collect();
+            let fresh = Resolver::new(set.iter().copied());
+            let before = resolve_all(&fresh);
+            for (i, p) in paths.iter().enumerate() {
+                let mut inc = Resolver::new(set.iter().copied());
+                let present = mask & (1 << i) != 0;
+                if present {
+                    inc.remove(p);
+                } else {
+                    inc.add(p);
+                }
+                let other: Vec<&str> = (0..paths.len())
+                    .filter(|j| (mask ^ (1 << i)) & (1 << j) != 0)
+                    .map(|j| paths[j])
+                    .collect();
+                let rebuilt = Resolver::new(other.iter().copied());
+                let after = resolve_all(&inc);
+                assert_eq!(after, resolve_all(&rebuilt), "{set:?} toggling {p}");
+                let pk = path_keys(p);
+                for (n, (b, a)) in before.iter().zip(&after).enumerate() {
+                    if b != a {
+                        assert!(
+                            keys[n].as_ref().is_some_and(|k| pk.contains(k)),
+                            "link #{n} changed ({b:?} -> {a:?}) toggling {p}, key {:?} not in {pk:?}",
+                            keys[n]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

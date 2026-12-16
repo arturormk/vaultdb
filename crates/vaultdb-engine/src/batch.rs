@@ -226,7 +226,7 @@ impl Vault {
             }
         })?;
         drop(lock);
-        let index_warning = self.index.sync(false).err().map(|e| e.to_string());
+        let index_warning = self.sync_ops(&ops, &preserved);
         Ok(Batched {
             steps: done,
             files: out,

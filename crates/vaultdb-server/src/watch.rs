@@ -49,29 +49,80 @@ impl Default for WatchOptions {
     }
 }
 
-/// Does this event say something about the vault's content?
-fn relevant(ev: &Event, root: &Path, scan: &ScanOptions) -> bool {
-    if ev.need_rescan() {
-        return true;
+/// What a burst of events asks to sync.
+#[derive(Debug, Default)]
+enum Pending {
+    #[default]
+    Nothing,
+    /// Just these files (vault-relative): they changed, appeared or went.
+    Files(BTreeSet<String>),
+    /// The whole vault: a folder changed, events were lost, or too many.
+    Vault,
+}
+
+/// More files than this in one burst (a `git checkout`, a sync client)
+/// sync the whole vault.
+const MAX_FILES: usize = 1000;
+
+impl Pending {
+    fn vault(&mut self) {
+        *self = Pending::Vault;
     }
-    match ev.kind {
-        // Reads and opens change nothing; a close after writing does.
-        EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
-        EventKind::Access(_) => return false,
-        _ => {}
+
+    fn file(&mut self, rel: String) {
+        match self {
+            Pending::Vault => {}
+            Pending::Nothing => *self = Pending::Files(BTreeSet::from([rel])),
+            Pending::Files(s) => {
+                s.insert(rel);
+                if s.len() > MAX_FILES {
+                    *self = Pending::Vault;
+                }
+            }
+        }
     }
-    if ev.paths.is_empty() {
-        return true;
+
+    /// Add what `ev` says changed. Files that are part of the vault are
+    /// named; anything about a folder (watched, or one that is a folder now)
+    /// needs the whole vault, which also watches new folders.
+    fn add(&mut self, ev: &Event, root: &Path, scan: &ScanOptions, dirs: &BTreeSet<String>) {
+        if ev.need_rescan() || ev.paths.is_empty() {
+            return self.vault();
+        }
+        match ev.kind {
+            // Reads and opens change nothing; a close after writing does.
+            EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+            EventKind::Access(_) => return,
+            _ => {}
+        }
+        for p in &ev.paths {
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            // VaultDB's own temp files come and go with every write.
+            if vaultdb_core::is_temp(name) || !scan.includes_path(&rel) {
+                continue;
+            }
+            if rel.is_empty()
+                || dirs.contains(&rel)
+                || std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+            {
+                // A folder: possibly one being skipped (hidden or
+                // excluded), which the sync leaves out anyway.
+                if rel.is_empty() || scan.includes_dir(name) {
+                    return self.vault();
+                }
+                continue;
+            }
+            self.file(rel);
+        }
     }
-    ev.paths.iter().any(|p| {
-        let Ok(rel) = p.strip_prefix(root) else {
-            return false;
-        };
-        let rel = rel.to_string_lossy();
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
-        // VaultDB's own temp files come and go with every write.
-        !vaultdb_core::is_temp(name) && scan.includes_path(&rel)
-    })
 }
 
 struct Watched {
@@ -133,21 +184,57 @@ pub fn spawn(
         .name("vaultdb-watch".into())
         .spawn(move || {
             loop {
+                let mut pending = Pending::Nothing;
                 match rx.recv_timeout(opts.periodic) {
-                    Ok(Ok(ev)) if !relevant(&ev, &root, &scan) => continue,
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => log.line(&format!("[watch] {e}")),
-                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(Ok(ev)) => pending.add(&ev, &root, &scan, &w.dirs),
+                    Ok(Err(e)) => {
+                        log.line(&format!("[watch] {e}"));
+                        pending.vault();
+                    }
+                    // The periodic sync, for whatever events cannot show.
+                    Err(RecvTimeoutError::Timeout) => pending.vault(),
                     Err(RecvTimeoutError::Disconnected) => return,
+                }
+                if matches!(pending, Pending::Nothing) {
+                    continue;
                 }
                 // Let the burst settle.
                 let first = Instant::now();
                 loop {
                     match rx.recv_timeout(opts.quiet) {
-                        Ok(_) if first.elapsed() < opts.max_delay => continue,
-                        Ok(_) | Err(RecvTimeoutError::Timeout) => break,
+                        Ok(r) => {
+                            match r {
+                                Ok(ev) => pending.add(&ev, &root, &scan, &w.dirs),
+                                Err(e) => {
+                                    log.line(&format!("[watch] {e}"));
+                                    pending.vault();
+                                }
+                            }
+                            if first.elapsed() >= opts.max_delay {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
+                }
+                let report = |r: &vaultdb_index::SyncReport| {
+                    if r.added + r.updated + r.removed > 0 {
+                        log.line(&format!(
+                            "[watch] synced: {} added, {} updated, {} removed ({} ms)",
+                            r.added, r.updated, r.removed, r.elapsed_ms
+                        ));
+                    }
+                };
+                if let Pending::Files(files) = pending {
+                    // Usually VaultDB's own writes, already indexed: a stat each.
+                    let files: Vec<String> = files.into_iter().collect();
+                    match core.call_blocking(move |v| v.sync_paths(&files)) {
+                        None => return,
+                        Some(Ok(r)) => report(&r),
+                        Some(Err(e)) => log.line(&format!("[watch] sync failed: {e}")),
+                    }
+                    continue;
                 }
                 // Sync until no new directory appeared during the sync.
                 for _ in 0..5 {
@@ -156,12 +243,7 @@ pub fn spawn(
                     };
                     match result {
                         Ok(r) => {
-                            if r.added + r.updated + r.removed > 0 {
-                                log.line(&format!(
-                                    "[watch] synced: {} added, {} updated, {} removed ({} ms)",
-                                    r.added, r.updated, r.removed, r.elapsed_ms
-                                ));
-                            }
+                            report(&r);
                             if w.reconcile(&r.dirs, &log) == 0 {
                                 break;
                             }
