@@ -83,9 +83,7 @@ Cargo workspace (Rust 2024 edition, MSRV 1.89):
   at `/uploads` (`src/tus.rs`, D24), signed links to files for browsers
   (`src/links.rs`, key in `.vaultdb/link.key`, D25); the file watcher
   (`src/watch.rs`) keeps the index current (D9). HTTP requires the bearer
-  token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11); behind
-  LoginProxy, a Unix socket (`--gateway-socket`) takes LoginProxy's
-  identity headers instead (`src/gateway.rs`, D38).
+  token in `<vault>/.vaultdb/server.token` (`src/auth.rs`, D11).
 - `crates/vaultdb-cli/`: the `vaultdb` binary: `index`, `query`, `changes`, `search`, `info`,
   `grep`, `read`, `create`, `set`, `unset`, `append`, `remove-item`, `rename-prop`,
   `edit`, `task`, `mv`, `rm`, `batch`, `attach`, `write`, `serve` (`-C <vault>`, `--format json`; exit code 3 = conflict).

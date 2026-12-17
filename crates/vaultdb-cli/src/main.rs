@@ -161,15 +161,6 @@ enum Cmd {
         /// and the key of signed links (<vault>/.vaultdb/link.key), revoking every link.
         #[arg(long, conflicts_with = "stdio")]
         rotate_token: bool,
-        /// Also serve LoginProxy on this Unix socket (mode 0660; give LoginProxy
-        /// access through its group or directory). LoginProxy authenticates every
-        /// request there and forwards the user's identity instead of the token.
-        #[arg(long, value_name = "PATH", conflicts_with = "stdio")]
-        gateway_socket: Option<PathBuf>,
-        /// The URL LoginProxy serves the vault at (e.g. https://vault.example.org),
-        /// so links made with sign_url through the socket are absolute.
-        #[arg(long, value_name = "URL", requires = "gateway_socket")]
-        public_url: Option<String>,
     },
     /// Show the vault and index status.
     Info,
@@ -418,15 +409,8 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
         no_watch,
         log,
         rotate_token,
-        gateway_socket,
-        public_url,
     } = &cli.cmd
     {
-        if let Some(u) = public_url
-            && !(u.starts_with("https://") || u.starts_with("http://"))
-        {
-            return Err(format!("--public-url {u:?}: give an http:// or https:// URL").into());
-        }
         let log = match log {
             Some(f) => vaultdb_server::Log::new(Box::new(
                 std::fs::OpenOptions::new()
@@ -451,30 +435,9 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let root = cli.vault.canonicalize()?;
             let (token, file) = vaultdb_server::auth::load_or_create(&root, *rotate_token)?;
             let link_key = vaultdb_server::auth::link_key(&root, *rotate_token)?;
-            let http = vaultdb_server::serve_http(
-                handle.clone(),
-                log.clone(),
-                addr,
-                token,
-                &file,
-                link_key,
-            );
-            match gateway_socket {
-                None => rt.block_on(http),
-                #[cfg(unix)]
-                Some(path) => rt.block_on(async {
-                    let gw = vaultdb_server::serve_gateway(
-                        handle,
-                        log,
-                        path,
-                        link_key,
-                        public_url.as_deref(),
-                    );
-                    tokio::try_join!(http, gw).map(|_| ())
-                }),
-                #[cfg(not(unix))]
-                Some(_) => Err("--gateway-socket needs a Unix system".into()),
-            }
+            rt.block_on(vaultdb_server::serve_http(
+                handle, log, addr, token, &file, link_key,
+            ))
             .map_err(|e| e as Box<dyn std::error::Error>)?;
         }
         return Ok(ExitCode::SUCCESS);
