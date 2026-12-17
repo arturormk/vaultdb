@@ -44,6 +44,8 @@ vaultdb -C /path/to/vault serve --port 9000
 | `--no-watch` | Don't watch the vault: the index is synced at start only. |
 | `--log <file>` | Append the log to a file instead of stderr. |
 | `--rotate-token` | Replace the access token (see below) and the key of signed links, revoking every link. |
+| `--gateway-socket <path>` | Also serve [LoginProxy](#behind-loginproxy) on this Unix socket. |
+| `--public-url <url>` | With `--gateway-socket`: the URL LoginProxy serves the vault at, so signed links made through the socket are absolute. |
 
 At startup the server syncs the index, then starts a file watcher, so changes
 made in Obsidian or other editors show up in queries within about 100 ms.
@@ -79,7 +81,46 @@ The server also limits who can connect:
   from web pages.
 
 The API is therefore for programs on the same machine running as the same
-user. Remote access is deliberately not offered.
+user. For anyone else, put VaultDB behind LoginProxy.
+
+### Behind LoginProxy
+
+LoginProxy can authenticate
+people (with a browser session) and agents (with LoginProxy access tokens)
+before their requests reach VaultDB. VaultDB then serves the same API,
+`/mcp`, `/files` and `/uploads` on a second listener, a Unix socket:
+
+```sh
+vaultdb -C /srv/vault serve --gateway-socket /run/vaultdb/gateway.sock \
+    --public-url https://vault.example.org
+```
+
+- On the socket, the identity LoginProxy forwards (`X-Auth-User-Id`,
+  `X-Auth-Credential`) takes the token's place. VaultDB's own token is not
+  accepted there, and the loopback listener ignores identity headers.
+- Only LoginProxy may be able to connect, or anyone who can could claim to
+  be any user. The socket is created with mode 0660, never wider, even for a
+  moment. Give LoginProxy access through the socket's group (the group
+  VaultDB runs as) or its directory, and nobody else.
+- A request without an identity gets 401 and one with a malformed identity
+  gets 400. Configure VaultDB's application in LoginProxy with
+  `authentication: required`, and `access_tokens: true` for agents.
+- The `Host` check does not apply on the socket: LoginProxy and NGINX decide
+  which names reach the vault.
+- LoginProxy refuses cross-origin writes made with a session cookie (its
+  ADR 0014), so pages on other sites cannot use a signed-in browser to
+  change the vault.
+- [Signed links](#signed-links) still open files without an identity, if
+  LoginProxy lets the request through (for example with `/files/` in its
+  `public_paths`).
+- Every authenticated user may read and write the whole vault. Control who
+  gets in through LoginProxy: its realm, and the applications a token is
+  limited to.
+- The log names the user of each request: `user=<uuid> via=session` or
+  `via=access_token`.
+- LoginProxy's session cookies are host-only, so the login page must be on
+  the same host as VaultDB, for example with NGINX sending `/login` to the
+  application that renders it.
 
 ## Requests and responses
 
@@ -141,8 +182,8 @@ shape:
 
 | Status | Cause |
 |---|---|
-| 400 | The body is not valid JSON. |
-| 401 | The token is missing or wrong. The response has a `WWW-Authenticate: Bearer` header. |
+| 400 | The body is not valid JSON, or (behind LoginProxy) LoginProxy's identity headers are malformed. |
+| 401 | The token is missing or wrong. The response has a `WWW-Authenticate: Bearer` header. Behind LoginProxy: the request has no identity. |
 | 403 | The `Host` or `Origin` is not a loopback name, or a [signed link](#signed-links) was changed, expired, or made with a key since rotated. |
 | 415 | `Content-Type` is not `application/json`. |
 
