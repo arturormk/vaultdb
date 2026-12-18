@@ -63,12 +63,13 @@ so there is nothing else to install.
 
 ```sh
 git clone https://github.com/arturormk/vaultdb.git && cd vaultdb
-./quickstart.sh release     # builds, then offers to install `vaultdb` into ~/.cargo/bin
+./quickstart.sh release     # builds, then offers to install `vaultdb`
 ./quickstart.sh debug       # a debug build in target/debug, nothing installed
 ```
 
-`quickstart.sh` checks your Rust version first. Set `INSTALL_DIR` to install
-somewhere else. Or use cargo directly:
+`quickstart.sh` checks your Rust version first. It installs into
+`~/.cargo/bin`, or `~/.local/bin` if that folder does not exist. Set
+`INSTALL_DIR` to install somewhere else. Or use cargo directly:
 
 ```sh
 cargo install --path crates/vaultdb-cli     # installs `vaultdb` into ~/.cargo/bin
@@ -145,7 +146,7 @@ Projects/Beta.md  6
 3 rows
 
 $ vaultdb search "budget review"
-Projects/Alpha.md:11-13 § Risks
+Projects/Alpha.md:11-13 § Risks  (in text)
     - [ ] [budget] [review] #finance
 ```
 
