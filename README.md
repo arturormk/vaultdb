@@ -763,7 +763,8 @@ The design follows a written blueprint:
 - **Links:** block references (`^id`) and heading targets are stored but not
   checked. Note aliases are not used for resolution.
 - **Server:** HTTP is for this machine only: there is no TLS, and it never
-  listens beyond loopback.
+  listens beyond loopback. To run it on a server as the store of another
+  application, see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## Contributing
 
