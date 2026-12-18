@@ -456,6 +456,48 @@ fn renaming_a_note_updates_every_link_in_one_change() {
     assert_eq!(at, [("Home.md", 8), ("Projects/Alpha Prime.md", 7)]);
 }
 
+/// Wikis in several folders with the same page names, linked by bare name:
+/// each link reaches the page beside it (as in Obsidian), for backlinks,
+/// vault_info and renames.
+#[test]
+fn same_page_names_in_several_folders() {
+    let (t, mut v) = vault("wikis");
+    for w in ["Wiki1", "Wiki2"] {
+        v.create(&format!("{w}/Home.md"), "# Home\n").unwrap();
+        v.create(&format!("{w}/Other.md"), "Back to [[Home]].\n")
+            .unwrap();
+    }
+    v.create("Wiki2/Start.md", "# Start\n").unwrap();
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT path, resolved, status FROM links WHERE path LIKE 'Wiki%' ORDER BY path"
+        ),
+        json!([
+            ["Wiki1/Other.md", "Wiki1/Home.md", "resolved"],
+            ["Wiki2/Other.md", "Wiki2/Home.md", "resolved"]
+        ])
+    );
+    let opts = vaultdb_engine::MoveOptions::default();
+    let m = v
+        .move_path("Wiki1/Home.md", "Wiki1/Start.md", None, &opts)
+        .unwrap();
+    // `Start` is in Wiki2 as well, but from Wiki1 the bare name reaches Wiki1's.
+    assert_eq!(read(&t, "Wiki1/Other.md"), "Back to [[Start]].\n");
+    assert_eq!(read(&t, "Wiki2/Other.md"), "Back to [[Home]].\n");
+    assert_eq!(m.updated.len(), 1, "{:?}", m.updated);
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT path, resolved FROM links WHERE path LIKE 'Wiki%' ORDER BY path"
+        ),
+        json!([
+            ["Wiki1/Other.md", "Wiki1/Start.md"],
+            ["Wiki2/Other.md", "Wiki2/Home.md"]
+        ])
+    );
+}
+
 #[test]
 fn moving_keeps_names_that_still_work_and_fixes_relative_links() {
     let (t, mut v) = vault("move");
@@ -590,6 +632,57 @@ fn deletes_go_to_the_trash_and_report_links_left_behind() {
         v.delete_path("Projects/Beta.md", None, true).unwrap_err(),
         Error::NotFound(_)
     ));
+}
+
+/// A note deleted for good leaves no readable copy of its text in the index
+/// files: not in freed pages (secure_delete), not in the full-text segments,
+/// not in older pages the log still holds.
+#[test]
+fn text_deleted_for_good_is_gone_from_the_index_files() {
+    let (t, mut v) = vault("secure-delete");
+    let secret = "Zorblaxian quintessence";
+    // As the full-text index stores it (lowercased, stemmed).
+    let term = "zorblax";
+    let text = format!("---\ncode: {secret} prop\n---\n# {secret} heading\n\n{secret} body.\n");
+    v.create("Secret.md", &text).unwrap();
+    // Several later writes, so the log holds several copies of the pages.
+    for i in 0..3 {
+        v.create(&format!("Other {i}.md"), "filler\n").unwrap();
+    }
+    let index = t.0.join(".vaultdb/index.sqlite");
+    let found = || -> Vec<String> {
+        ["", "-wal"]
+            .iter()
+            .filter(|sfx| {
+                let bytes = std::fs::read(format!("{}{sfx}", index.display())).unwrap_or_default();
+                [secret, term]
+                    .iter()
+                    .any(|s| bytes.windows(s.len()).any(|w| w == s.as_bytes()))
+            })
+            .map(|s| s.to_string())
+            .collect()
+    };
+    assert!(!found().is_empty(), "the test must see the text before");
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT count(*) FROM fts_vocab WHERE term = 'zorblaxian'"
+        ),
+        json!([[1]])
+    );
+
+    let d = v.delete_path("Secret.md", None, true).unwrap();
+    assert_eq!(d.index_warning, None);
+    assert_eq!(found(), Vec::<String>::new(), "text left in index files");
+    assert_eq!(
+        rows(
+            &v,
+            "SELECT count(*) FROM fts_vocab WHERE term = 'zorblaxian'"
+        ),
+        json!([[0]])
+    );
+    let wal = std::fs::metadata(format!("{}-wal", index.display())).map_or(0, |m| m.len());
+    assert_eq!(wal, 0, "the log is emptied");
 }
 
 #[test]

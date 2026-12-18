@@ -228,9 +228,13 @@ Quote property names that are not plain identifiers: `"due date"`,
 
 How links are resolved:
 
-- Links resolve as in Obsidian: `[[Name]]` by name anywhere in the vault,
-  `[[Folder/Name]]` by path suffix, Markdown links relative to the note, all
-  case-insensitive. A name that matches several files is `ambiguous`.
+- Links resolve as in Obsidian: `[[Name]]` by name, in the linking note's own
+  folder first, else anywhere in the vault; `[[Folder/Name]]` by path suffix;
+  Markdown links relative to the note; all case-insensitive. A name that
+  matches several files, none of them beside the note or at the vault root,
+  is `ambiguous`. So `[[Home]]` in `Wiki1/Other.md` reaches `Wiki1/Home.md`
+  even when `Wiki2/Home.md` exists, and renaming that page rewrites the link
+  to the shortest name that reaches it from there (`[[Start]]`).
 - Backlinks are a plain query: `SELECT path FROM links WHERE resolved = 'X.md'`.
 
 ### Values and typing
@@ -515,7 +519,11 @@ them done.
 `delete_note` and `vaultdb rm` move the file or folder to the vault's `.trash/` folder
 (Obsidian's own trash), keeping its folder path there (`.trash/Projects/Old.md`,
 then `Old 1.md`, ...). `permanent` (`--permanent`) deletes a file for good;
-folders only go to the trash (empty it in Obsidian). Links to
+folders only go to the trash (empty it in Obsidian). What the index held of a
+file deleted for good does not stay readable in `.vaultdb/`: deleted content is
+overwritten in the index file, the full-text index drops its terms, the index's
+log is emptied, and its scaled images are removed. (Filesystem-level copies,
+such as snapshots or blocks not yet reused, are beyond VaultDB.) Links to
 a deleted note are not changed; the result lists the notes that still link to
 it.
 

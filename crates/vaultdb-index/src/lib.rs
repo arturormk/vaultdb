@@ -45,6 +45,8 @@ pub enum Error {
     Search(String),
     #[error("refusing to use the index: {0}")]
     Unsafe(String),
+    #[error("index database busy: {0}")]
+    Busy(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -273,8 +275,11 @@ fn connect(path: &Path) -> Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    // secure_delete: deleted content is overwritten with zeros, freed pages
+    // included, so text deleted from the vault does not stay in the file.
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;",
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;
+         PRAGMA secure_delete=ON;",
     )?;
     fts::tokenizer::register(&conn).map_err(Error::Search)?;
     sql::register(&conn)?;
@@ -454,6 +459,37 @@ impl Index {
     pub fn defer_checkpoints(&mut self) -> Result<()> {
         self.deferred = true;
         self.conn.execute_batch("PRAGMA wal_autocheckpoint=0")?;
+        Ok(())
+    }
+
+    /// After a note was deleted for good: leave no readable copy of its
+    /// text in the index files. The file overwrites deleted content
+    /// (`secure_delete`), and `sections_fts` drops a row's terms at once
+    /// (FTS5 `secure-delete`). Two copies remain, and this removes them:
+    /// - `docs_fts` cannot drop terms at once (it stores no text, and FTS5
+    ///   then only marks rows deleted), so its segments are merged into one
+    ///   (`optimize`), which rewrites them without the deleted rows; its
+    ///   cost grows with the vault (~0.2 s for 9 MB of terms, 800 notes);
+    /// - the log can hold older copies of pages: it is copied into the
+    ///   file and emptied (`TRUNCATE`), waiting for readers.
+    ///
+    /// `notes`: whether a note was deleted (else only the log is emptied).
+    /// An error if readers kept the log from being emptied.
+    pub fn scrub_deleted(&self, notes: bool) -> Result<()> {
+        if notes {
+            self.conn
+                .execute_batch("INSERT INTO docs_fts(docs_fts) VALUES ('optimize')")?;
+        }
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(Error::Busy(
+                "the index's log, which may still hold deleted text, could not be \
+                 emptied: readers kept it busy"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 

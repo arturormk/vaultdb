@@ -957,8 +957,10 @@ the move with a 400 that lists each such link.
 {"path": "Projects/Gamma.md", "trash_path": ".trash/Projects/Gamma.md", "linked_from": [], "warning": null}
 ```
 
-`trash_path` is `null` for a permanent delete. Links to a deleted file are
-not changed. `linked_from` lists the notes whose links now point nowhere.
+`trash_path` is `null` for a permanent delete. A permanent delete also leaves
+no readable copy of the file's text in the index files (`.vaultdb/`); if
+readers kept the index's log from being emptied, `warning` says so. Links to a
+deleted file are not changed. `linked_from` lists the notes whose links now point nowhere.
 `preserved_external_copies` appears, as for `move_note`, when another
 program saved at the moment of the delete.
 

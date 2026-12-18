@@ -3,7 +3,8 @@
 //!
 //! Rules (Obsidian-compatible, case-insensitive):
 //! - wikilinks and property links: `[[Name]]` matches a file named `Name` or
-//!   `Name.md` anywhere; `[[Folder/Name]]` matches a path ending in
+//!   `Name.md` in the linking note's own folder first, as Obsidian does,
+//!   else anywhere; `[[Folder/Name]]` matches a path ending in
 //!   `Folder/Name(.md)`; `[[]]`/`[[#heading]]` is the note itself;
 //! - Markdown links: relative to the note's folder (or the vault root with a
 //!   leading `/`); if that fails and the target has no `/`, by name.
@@ -172,8 +173,16 @@ impl Resolver {
         }
     }
 
-    fn by_name_or_suffix(&self, target: &str) -> Resolution {
+    fn by_name_or_suffix(&self, source: &str, target: &str) -> Resolution {
         let t = target.trim_start_matches('/').to_lowercase();
+        // A bare name: the file beside the linking note first, as Obsidian
+        // does (it shares the name, so the link's key still finds it).
+        if !t.contains('/')
+            && let Some((folder, _)) = source.rsplit_once('/')
+            && let Some(p) = self.exact(&format!("{folder}/{t}"))
+        {
+            return Resolution::Resolved(p.clone());
+        }
         if let Some(p) = self.exact(&t) {
             return Resolution::Resolved(p.clone());
         }
@@ -204,7 +213,7 @@ impl Resolver {
             return Resolution::Resolved(source.to_string());
         }
         match link.kind {
-            LinkKind::Wikilink | LinkKind::Property => self.by_name_or_suffix(&link.target),
+            LinkKind::Wikilink | LinkKind::Property => self.by_name_or_suffix(source, &link.target),
             LinkKind::Markdown => {
                 let folder = source.rsplit_once('/').map_or("", |(f, _)| f);
                 let joined = if link.target.starts_with('/') {
@@ -218,7 +227,7 @@ impl Resolver {
                 if link.target.contains('/') {
                     Resolution::Unresolved
                 } else {
-                    self.by_name_or_suffix(&link.target)
+                    self.by_name_or_suffix(source, &link.target)
                 }
             }
         }
@@ -274,6 +283,34 @@ mod tests {
         );
         assert_eq!(m("Unique.md"), Resolution::Resolved("B/Unique.md".into()));
         assert_eq!(m("../../outside.md"), Resolution::Unresolved);
+        // Several by that name: the one in the linking note's folder.
+        let a = |t| r.resolve("A/Other.md", &link(LinkKind::Wikilink, t));
+        assert_eq!(a("Note"), Resolution::Resolved("A/Note.md".into()));
+        assert_eq!(a("note.md"), Resolution::Resolved("A/Note.md".into()));
+        let b = |t| r.resolve("B/Other.md", &link(LinkKind::Property, t));
+        assert_eq!(b("Note"), Resolution::Resolved("B/Note.md".into()));
+        // Only the note's own folder, not a parent or child.
+        let c = |t| r.resolve("A/Deep/Other.md", &link(LinkKind::Wikilink, t));
+        assert_eq!(c("Note"), Resolution::Ambiguous(2));
+        // The own folder comes before the vault root, which comes before
+        // the rest.
+        let r = Resolver::new(["Note.md", "A/Note.md", "B/Note.md", "A/note.MD"]);
+        let at = |src, t| r.resolve(src, &link(LinkKind::Wikilink, t));
+        assert_eq!(
+            at("A/X.md", "Note"),
+            Resolution::Resolved("A/note.MD".into())
+        );
+        assert_eq!(
+            at("B/X.md", "note"),
+            Resolution::Resolved("B/Note.md".into())
+        );
+        assert_eq!(at("C/X.md", "Note"), Resolution::Resolved("Note.md".into()));
+        assert_eq!(at("X.md", "Note"), Resolution::Resolved("Note.md".into()));
+        // A folder in the link is not looked up beside the note.
+        assert_eq!(
+            at("A/X.md", "B/Note"),
+            Resolution::Resolved("B/Note.md".into())
+        );
     }
 
     /// Every link kind and shape against paths that collide by name, case

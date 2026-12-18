@@ -472,7 +472,30 @@ impl Vault {
                 }
             }
         }
-        self.index.sync_paths(&paths).err().map(|e| e.to_string())
+        let synced = self.index.sync_paths(&paths);
+        // A delete without the trash is for good: what the index held of
+        // the file must not stay readable in the log or the image cache. The
+        // index file itself overwrites deleted content (secure_delete).
+        let deleted: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match op {
+                TxnOp::Delete { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect();
+        if deleted.is_empty() {
+            return synced.err().map(|e| e.to_string());
+        }
+        let mut warnings: Vec<String> = synced.err().map(|e| e.to_string()).into_iter().collect();
+        if warnings.is_empty()
+            && let Err(e) = self.index.scrub_deleted(deleted.iter().any(|p| is_md(p)))
+        {
+            warnings.push(e.to_string());
+        }
+        if let Err(e) = self.prune_images() {
+            warnings.push(format!("scaled images of deleted files: {e}"));
+        }
+        (!warnings.is_empty()).then(|| warnings.join("; "))
     }
 
     /// Commit `ops` as one transaction. Returns the conflict copies of late

@@ -7,7 +7,7 @@
 //! [`VERSION`] or the analyzer changes, the index file is deleted and rebuilt.
 
 /// Bump when the schema or the meaning of any stored value changes.
-pub const VERSION: &str = "5";
+pub const VERSION: &str = "6";
 
 /// Stemmers and their version: a change means different tokens (D3).
 pub fn analyzer_version() -> String {
@@ -74,6 +74,10 @@ CREATE VIRTUAL TABLE docs_fts USING fts5(title, props, body, tokenize = 'vaultdb
                                          content = '', contentless_delete = 1);
 CREATE VIRTUAL TABLE sections_fts USING fts5(heading, body, tokenize = 'vaultdb en es');
 CREATE VIRTUAL TABLE fts_vocab USING fts5vocab(docs_fts, row);
+-- A deleted row's terms leave the full-text index at once, not at a later
+-- merge of its segments: text deleted for good does not stay readable.
+-- (docs_fts cannot: see `Index::scrub_deleted`.)
+INSERT INTO sections_fts(sections_fts, rank) VALUES ('secure-delete', 1);
 
 -- The change log (D31): what each sync found changed, read with a cursor
 -- (`changes`). AUTOINCREMENT: numbers are never reused after pruning.

@@ -551,6 +551,56 @@ mod tests {
         assert_eq!(r.changes.len(), 1);
     }
 
+    /// Pages with the same names in several folders, linked by bare name
+    /// from beside them (Obsidian takes the one in the linking note's folder).
+    #[test]
+    fn same_names_in_several_folders() {
+        let paths = &[
+            "Wiki1/Home.md",
+            "Wiki1/Other.md",
+            "Wiki2/Home.md",
+            "Wiki2/Other.md",
+            "Wiki2/Start.md",
+        ];
+        let doc = "[[Home]] [[Home#Top|home]] [[Wiki1/Home]] [[Wiki2/Home]]\n";
+        let r = run(
+            paths,
+            &[("Wiki1/Home.md", "Wiki1/Start.md")],
+            "Wiki1/Other.md",
+            doc,
+        );
+        // `Start` is also in Wiki2, but from Wiki1 the bare name reaches Wiki1's.
+        assert_eq!(
+            r.content, "[[Start]] [[Start#Top|home]] [[Wiki1/Start]] [[Wiki2/Home]]\n",
+            "{r:?}"
+        );
+        assert!(r.unfixed.is_empty());
+        // The same link beside the other Home is not touched.
+        let r = run(
+            paths,
+            &[("Wiki1/Home.md", "Wiki1/Start.md")],
+            "Wiki2/Other.md",
+            "[[Home]]\n",
+        );
+        assert!(r.changes.is_empty() && r.unfixed.is_empty(), "{r:?}");
+        // A link from elsewhere that reached Wiki1/Home by its folder needs it still.
+        let r = run(
+            paths,
+            &[("Wiki1/Home.md", "Wiki1/Start.md")],
+            "Wiki2/Other.md",
+            "[[Wiki1/Home]]\n",
+        );
+        assert_eq!(r.content, "[[Wiki1/Start]]\n");
+        // A note that moves away from its Home keeps reaching it.
+        let r = run(
+            paths,
+            &[("Wiki1/Other.md", "Other.md")],
+            "Wiki1/Other.md",
+            "[[Home]]\n",
+        );
+        assert_eq!(r.content, "[[Wiki1/Home]]\n", "{r:?}");
+    }
+
     #[test]
     fn markdown_links_relative_encoded_with_fragment() {
         let doc = "[a](../Projects/Old.md#Plan) ![p](../img/pic.png) [b](<../Projects/Old.md>) [c](/Projects/Old.md \"t\")\n";
