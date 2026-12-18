@@ -306,10 +306,17 @@ mod tests {
         );
         assert_eq!(at("C/X.md", "Note"), Resolution::Resolved("Note.md".into()));
         assert_eq!(at("X.md", "Note"), Resolution::Resolved("Note.md".into()));
-        // A folder in the link is not looked up beside the note.
+        // A folder in the link is not looked up beside the note: the vault
+        // path wins over one beside it (checked in Obsidian).
         assert_eq!(
             at("A/X.md", "B/Note"),
             Resolution::Resolved("B/Note.md".into())
+        );
+        let r = Resolver::new(["Sub/Name.md", "A/Sub/Name.md"]);
+        let at = |src, t| r.resolve(src, &link(LinkKind::Wikilink, t));
+        assert_eq!(
+            at("A/X.md", "Sub/Name"),
+            Resolution::Resolved("Sub/Name.md".into())
         );
     }
 
