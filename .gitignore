@@ -37,3 +37,6 @@ __test_vault/
 # Python
 __pycache__/
 .venv/
+
+# Judged queries for a private vault (they would reveal its contents)
+tools/fts-lab/queries/test-vault.tsv

@@ -50,7 +50,7 @@ Check proposals against `BLUEPRINT_REQUIREMENTS.md` §1. Most often relevant:
 
 ## Code layout and commands
 
-Cargo workspace (Rust 2024 edition, MSRV 1.89):
+Cargo workspace (Rust 2024 edition, MSRV 1.91):
 
 - `crates/vaultdb-frontmatter/`: lossless frontmatter parsing and self-verifying
   surgical edits (spike 1).

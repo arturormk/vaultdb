@@ -3,6 +3,7 @@ name = "query-lab"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
@@ -10,7 +11,7 @@ duckdb = { version = "1.20001.0", features = ["bundled", "json", "vscalar"], opt
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"], optional = true }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sqlparser = { version = "0.64.0", features = ["visitor"] }
-vaultdb-frontmatter = { version = "1.0.0", path = "../../crates/vaultdb-frontmatter" }
+vaultdb-frontmatter = { version = "1.0.0-rc1", path = "../../crates/vaultdb-frontmatter" }
 
 [features]
 # DuckDB is opt-in: its bundled C++ build takes ~8 minutes. `cargo build -p query-lab --features duckdb`

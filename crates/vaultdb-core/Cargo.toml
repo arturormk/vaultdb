@@ -1,8 +1,9 @@
 [package]
 name = "vaultdb-core"
-version = "1.0.0"
+version = "1.0.0-rc1"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 description = "VaultDB core: vault scanning, revisions, and parsing notes (frontmatter and Markdown structure)."
 
@@ -11,4 +12,4 @@ blake3 = "1"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
-vaultdb-frontmatter = { version = "1.0.0", path = "../vaultdb-frontmatter" }
+vaultdb-frontmatter = { version = "1.0.0-rc1", path = "../vaultdb-frontmatter" }

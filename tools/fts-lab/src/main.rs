@@ -502,9 +502,9 @@ mod tests {
         let (sections, docs) = fixture();
         let e = build("vaultdb", &sections, &docs, None).unwrap();
         for q in [
-            "Contratación",
-            "contratacion",
-            "licitaciones",
+            "Plástico",
+            "plastico",
+            "herramienta",
             "bombillas",
             "dreams",
             "quantizing",

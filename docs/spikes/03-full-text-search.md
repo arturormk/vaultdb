@@ -53,8 +53,8 @@ Test material:
 These came up during the spike and apply whichever engine is chosen.
 
 1. **Index whole documents, not only sections.** With sections alone, a query whose
-   words fall in different sections of the same note (`licitaciones gullhaven`)
-   finds nothing in any engine. Ranking documents and then locating the best section
+   words fall in different sections of the same note (a client's name and the
+   subject of the work) finds nothing in any engine. Ranking documents and then locating the best section
    inside each top document fixed this and also improved ranking: the target note
    rose to rank 1 in nearly every judged query.
 2. **Index the title and frontmatter text.** Titles carry much of a note's meaning,

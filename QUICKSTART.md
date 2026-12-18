@@ -9,7 +9,7 @@ VaultDB runs on Linux. Some examples use `curl` and `jq`.
 
 ## 1. Build and install
 
-You need Rust 1.89 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
+You need Rust 1.91 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
 so you don't need to install anything else.
 
 ```sh
@@ -36,7 +36,7 @@ If you only want a development build and no install, run
 Check the install:
 
 ```sh
-vaultdb --version           # vaultdb 1.0.0
+vaultdb --version           # vaultdb 1.0.0-rc1
 ```
 
 If you see `command not found`, the install folder is not on your `PATH`.

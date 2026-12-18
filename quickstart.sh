@@ -28,12 +28,12 @@ esac
 # Run from the repository root, wherever the script is called from.
 cd "$(dirname "$(readlink -f "$0")")"
 
-# Rust 1.89 or newer (the workspace's rust-version).
+# Rust 1.91 or newer (the workspace's rust-version).
 if ! command -v cargo >/dev/null; then
     echo "error: cargo not found. Install Rust from https://rustup.rs" >&2
     exit 1
 fi
-need=1.89
+need=1.91
 have=$(rustc --version | awk '{print $2}')
 if [[ $(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1) != "$need" ]]; then
     echo "error: Rust $need or newer is needed, found $have (try: rustup update)" >&2

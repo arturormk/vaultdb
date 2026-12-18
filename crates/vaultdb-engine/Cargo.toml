@@ -1,8 +1,9 @@
 [package]
 name = "vaultdb-engine"
-version = "1.0.0"
+version = "1.0.0-rc1"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 description = "VaultDB's engine: one API over the index and verified writes, shared by every interface (C19)."
 
@@ -15,10 +16,10 @@ libc = "0.2.191"
 regex = "1.13.2"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
-vaultdb-core = { version = "1.0.0", path = "../vaultdb-core" }
-vaultdb-index = { version = "1.0.0", path = "../vaultdb-index" }
-vaultdb-write = { version = "1.0.0", path = "../vaultdb-write" }
+vaultdb-core = { version = "1.0.0-rc1", path = "../vaultdb-core" }
+vaultdb-index = { version = "1.0.0-rc1", path = "../vaultdb-index" }
+vaultdb-write = { version = "1.0.0-rc1", path = "../vaultdb-write" }
 
 [dev-dependencies]
-vaultdb-core = { version = "1.0.0", path = "../vaultdb-core" }
-vaultdb-write = { version = "1.0.0", path = "../vaultdb-write" }
+vaultdb-core = { version = "1.0.0-rc1", path = "../vaultdb-core" }
+vaultdb-write = { version = "1.0.0-rc1", path = "../vaultdb-write" }

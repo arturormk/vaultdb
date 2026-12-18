@@ -7,7 +7,8 @@ exclude = ["tools/tus-check"]
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+repository = "https://github.com/arturormk/vaultdb"
+rust-version = "1.91"
 
 # Image decoding and scaling (D22) is ~50x slower unoptimised; keep debug
 # builds and tests usable without slowing down the rest of the build.

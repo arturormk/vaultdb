@@ -74,8 +74,9 @@ Environment variables for experiments:
 - `FTS_TANTIVY_WRITER=small`: single-threaded 15 MB Tantivy writer (default: 4 threads, 200 MB).
 - `FTS_CONTENTLESS_SECTIONS=1`: FTS5 stores no text at all (no snippets), to measure size.
 
-`queries/test-vault.tsv` holds judged queries for a private vault and is kept as an
-example; only `queries/fixtures.tsv` runs in tests.
+Judged queries for a private vault can be kept in `queries/test-vault.tsv`, which
+is git-ignored (it would reveal what the vault contains); only `queries/fixtures.tsv`
+runs in tests.
 
 ## Tests
 

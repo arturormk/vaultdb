@@ -85,7 +85,7 @@ user. Remote access is deliberately not offered.
 
 | Request | Purpose |
 |---|---|
-| `GET /api` | The server's version and its operations: `{"version": "1.0.0", "operations": [...], "call": "..."}` |
+| `GET /api` | The server's version and its operations: `{"version": "1.0.0-rc1", "operations": [...], "call": "..."}` |
 | `POST /api/<operation>` | Runs an operation. The body is a JSON object of arguments. |
 | `GET /files/<path>` | A file's bytes (or a range of them), or a scaled image. See [Files and images](#files-and-images). |
 | `PUT /files/<path>` | Upload a file's raw bytes, up to 4 GB. See [Uploading with PUT](#uploading-with-put). |

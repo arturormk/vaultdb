@@ -1,5 +1,8 @@
 # VaultDB
 
+[![CI](https://github.com/arturormk/vaultdb/actions/workflows/ci.yml/badge.svg)](https://github.com/arturormk/vaultdb/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 VaultDB turns a folder of Markdown notes into a database you can query,
 search and safely edit, from the command line, from programs and from AI
 agents. The folder stays an ordinary
@@ -33,6 +36,10 @@ What it does:
 > the MCP server. See [Limitations](#limitations). The design is in
 > [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md); decisions are logged in
 > [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md) §6.
+>
+> The current version is **1.0.0-rc1**, a release candidate: the JSON API,
+> MCP tools and query relations are meant to be what 1.0 ships, but may
+> still change before then.
 
 ## Contents
 
@@ -46,14 +53,16 @@ What it does:
 - [The experiment tools (`tools/`)](#the-experiment-tools-tools)
 - [Repository layout and development](#repository-layout-and-development)
 - [Limitations](#limitations)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## Install
 
-You need Rust 1.89 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
+You need Rust 1.91 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
 so there is nothing else to install.
 
 ```sh
-git clone <this repository> vaultdb && cd vaultdb
+git clone https://github.com/arturormk/vaultdb.git && cd vaultdb
 ./quickstart.sh release     # builds, then offers to install `vaultdb` into ~/.cargo/bin
 ./quickstart.sh debug       # a debug build in target/debug, nothing installed
 ```
@@ -755,3 +764,20 @@ The design follows a written blueprint:
   checked. Note aliases are not used for resolution.
 - **Server:** HTTP is for this machine only: there is no TLS, and it never
   listens beyond loopback.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security problems go through
+[SECURITY.md](SECURITY.md), never a public issue.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in VaultDB by you, as defined in the
+Apache-2.0 license, shall be dual licensed as above, without any additional
+terms or conditions.
