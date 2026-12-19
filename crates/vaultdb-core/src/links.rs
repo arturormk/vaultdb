@@ -2,9 +2,11 @@
 //! unresolved or ambiguous; nothing is enforced (no referential integrity).
 //!
 //! Rules (Obsidian-compatible, case-insensitive):
-//! - wikilinks and property links: `[[Name]]` matches a file named `Name` or
-//!   `Name.md` in the linking note's own folder first, as Obsidian does,
-//!   else anywhere; `[[Folder/Name]]` matches a path ending in
+//! - wikilinks and property links: `[[Name]]` matches the vault path `Name`
+//!   or `Name.md` (a file at the root), else that name in the linking note's
+//!   own folder, else anywhere, as Obsidian does; `[[./Name]]` and
+//!   `[[../Folder/Name]]` are relative to the note's folder;
+//!   `[[Folder/Name]]` matches a path ending in
 //!   `Folder/Name(.md)`; `[[]]`/`[[#heading]]` is the note itself;
 //! - Markdown links: relative to the note's folder (or the vault root with a
 //!   leading `/`); if that fails and the target has no `/`, by name.
@@ -88,7 +90,7 @@ pub fn link_key(source: &str, link: &Link) -> Option<String> {
         return None;
     }
     let t = link.target.trim_start_matches('/').to_lowercase();
-    if link.kind == LinkKind::Markdown {
+    if link.kind == LinkKind::Markdown || is_relative(&link.target) {
         let folder = source.rsplit_once('/').map_or("", |(f, _)| f);
         let joined = if link.target.starts_with('/') {
             link.target.to_lowercase()
@@ -102,6 +104,11 @@ pub fn link_key(source: &str, link: &Link) -> Option<String> {
         }
     }
     Some(name_of(&t).to_string())
+}
+
+/// A wikilink written relative to the note's folder: `./Name`, `../Name`.
+pub fn is_relative(target: &str) -> bool {
+    target.starts_with("./") || target.starts_with("../")
 }
 
 fn insert_sorted(v: &mut Vec<String>, p: &str) {
@@ -175,15 +182,17 @@ impl Resolver {
 
     fn by_name_or_suffix(&self, source: &str, target: &str) -> Resolution {
         let t = target.trim_start_matches('/').to_lowercase();
-        // A bare name: the file beside the linking note first, as Obsidian
-        // does (it shares the name, so the link's key still finds it).
+        // The vault path first (for a bare name, a file at the root), then a
+        // bare name beside the linking note, as Obsidian does (checked: with
+        // a root `Home.md`, `[[Home]]` anywhere opens it). The file beside
+        // the note shares the name, so the link's key still finds it.
+        if let Some(p) = self.exact(&t) {
+            return Resolution::Resolved(p.clone());
+        }
         if !t.contains('/')
             && let Some((folder, _)) = source.rsplit_once('/')
             && let Some(p) = self.exact(&format!("{folder}/{t}"))
         {
-            return Resolution::Resolved(p.clone());
-        }
-        if let Some(p) = self.exact(&t) {
             return Resolution::Resolved(p.clone());
         }
         let name = name_of(&t);
@@ -213,6 +222,13 @@ impl Resolver {
             return Resolution::Resolved(source.to_string());
         }
         match link.kind {
+            LinkKind::Wikilink | LinkKind::Property if is_relative(&link.target) => {
+                let folder = source.rsplit_once('/').map_or("", |(f, _)| f);
+                match normalize(&format!("{folder}/{}", link.target)).and_then(|n| self.exact(&n)) {
+                    Some(p) => Resolution::Resolved(p.clone()),
+                    None => Resolution::Unresolved,
+                }
+            }
             LinkKind::Wikilink | LinkKind::Property => self.by_name_or_suffix(source, &link.target),
             LinkKind::Markdown => {
                 let folder = source.rsplit_once('/').map_or("", |(f, _)| f);
@@ -292,20 +308,47 @@ mod tests {
         // Only the note's own folder, not a parent or child.
         let c = |t| r.resolve("A/Deep/Other.md", &link(LinkKind::Wikilink, t));
         assert_eq!(c("Note"), Resolution::Ambiguous(2));
-        // The own folder comes before the vault root, which comes before
-        // the rest.
-        let r = Resolver::new(["Note.md", "A/Note.md", "B/Note.md", "A/note.MD"]);
+        // The vault root comes first (checked in Obsidian), then the own
+        // folder, then the rest; `./` and `../` are relative to the note.
+        let r = Resolver::new([
+            "Note.md",
+            "A/Note.md",
+            "B/Note.md",
+            "A/note.MD",
+            "A/Solo.md",
+            "A/Only.md",
+            "B/Only.md",
+        ]);
         let at = |src, t| r.resolve(src, &link(LinkKind::Wikilink, t));
+        assert_eq!(at("A/X.md", "Note"), Resolution::Resolved("Note.md".into()));
+        assert_eq!(at("X.md", "Note"), Resolution::Resolved("Note.md".into()));
         assert_eq!(
-            at("A/X.md", "Note"),
+            at("A/X.md", "Only"),
+            Resolution::Resolved("A/Only.md".into())
+        );
+        assert_eq!(
+            at("B/X.md", "only"),
+            Resolution::Resolved("B/Only.md".into())
+        );
+        assert_eq!(at("C/X.md", "Only"), Resolution::Ambiguous(2));
+        assert_eq!(
+            at("A/X.md", "./Note"),
             Resolution::Resolved("A/note.MD".into())
         );
         assert_eq!(
-            at("B/X.md", "note"),
+            at("A/X.md", "../B/Note"),
             Resolution::Resolved("B/Note.md".into())
         );
-        assert_eq!(at("C/X.md", "Note"), Resolution::Resolved("Note.md".into()));
-        assert_eq!(at("X.md", "Note"), Resolution::Resolved("Note.md".into()));
+        assert_eq!(
+            at("A/X.md", "./Solo.md"),
+            Resolution::Resolved("A/Solo.md".into())
+        );
+        assert_eq!(at("B/X.md", "./Solo"), Resolution::Unresolved);
+        assert_eq!(at("A/X.md", "../../Note"), Resolution::Unresolved);
+        assert_eq!(
+            r.resolve("B/X.md", &link(LinkKind::Property, "./Note")),
+            Resolution::Resolved("B/Note.md".into())
+        );
         // A folder in the link is not looked up beside the note: the vault
         // path wins over one beside it (checked in Obsidian).
         assert_eq!(
@@ -359,6 +402,10 @@ mod tests {
             "..",
             "C/..",
             "Note.md.md",
+            "./Note",
+            "../Note.md",
+            "./y/z",
+            "../../x",
             "nothing",
         ];
         let sources = ["Note.md", "A/Note.md", "C/D/Other.md", "x/y/z.md", "Top.md"];

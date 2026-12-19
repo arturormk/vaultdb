@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::links::{Resolution, Resolver};
+use crate::links::{Resolution, Resolver, is_relative};
 use crate::markdown::{Link, LinkKind};
 use crate::note::{Note, parse_note};
 
@@ -161,12 +161,21 @@ fn strip_md(p: &str) -> &str {
 }
 
 /// The wikilink target for `want`: a full vault path if the link was written
-/// as the full path of `old`, else the shortest path suffix that resolves to
+/// as the full path of `old`, a path relative to the note if it was written
+/// relative (`./`, `../`), else the shortest path suffix that resolves to
 /// `want` alone. `.md` only if the link had it.
 fn wiki_target(link: &Link, old: &str, want: &str, source_after: &str, after: &Resolver) -> String {
     let written = link.target.trim_start_matches('/');
     let had_md = strip_md(written).len() != written.len();
     let base = if had_md { want } else { strip_md(want) };
+    if is_relative(&link.target) {
+        let rel = relative(source_after, base);
+        return if rel.starts_with("../") {
+            rel
+        } else {
+            format!("./{rel}")
+        };
+    }
     let full = written.contains('/') && strip_md(written).eq_ignore_ascii_case(strip_md(old));
     if full {
         let slash = if link.target.starts_with('/') {
@@ -219,7 +228,12 @@ fn md_target(link: &Link, want: &str, source_after: &str, after: &Resolver) -> S
             return name.to_string();
         }
     }
-    let from: Vec<&str> = source_after.split('/').collect();
+    relative(source_after, want)
+}
+
+/// The path `want` relative to the folder of the note `source`.
+fn relative(source: &str, want: &str) -> String {
+    let from: Vec<&str> = source.split('/').collect();
     let from = &from[..from.len() - 1];
     let to: Vec<&str> = want.split('/').collect();
     let common = from
@@ -591,6 +605,33 @@ mod tests {
             "[[Wiki1/Home]]\n",
         );
         assert_eq!(r.content, "[[Wiki1/Start]]\n");
+        // Written relative, it stays relative.
+        let r = run(
+            paths,
+            &[("Wiki1/Home.md", "Wiki1/Start.md")],
+            "Wiki1/Other.md",
+            "[[./Home|h]] [[../Wiki1/Home.md]]\n",
+        );
+        assert_eq!(r.content, "[[./Start|h]] [[./Start.md]]\n", "{r:?}");
+        let r = run(
+            paths,
+            &[("Wiki1/Home.md", "Wiki3/Home.md")],
+            "Wiki1/Other.md",
+            "[[./Home]]\n",
+        );
+        assert_eq!(r.content, "[[../Wiki3/Home]]\n", "{r:?}");
+        // With a `Home` at the root, a bare `[[Home]]` reaches it (as in
+        // Obsidian), so a rename beside the note is written `./`-relative
+        // only if it was; else by the shortest suffix that is unique.
+        let mut rooted = paths.to_vec();
+        rooted.push("Start.md");
+        let r = run(
+            &rooted,
+            &[("Wiki1/Home.md", "Wiki1/Start.md")],
+            "Wiki1/Other.md",
+            "[[Home]]\n",
+        );
+        assert_eq!(r.content, "[[Wiki1/Start]]\n", "{r:?}");
         // A note that moves away from its Home keeps reaching it.
         let r = run(
             paths,

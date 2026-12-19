@@ -228,13 +228,19 @@ Quote property names that are not plain identifiers: `"due date"`,
 
 How links are resolved:
 
-- Links resolve as in Obsidian: `[[Name]]` by name, in the linking note's own
-  folder first, else anywhere in the vault; `[[Folder/Name]]` by path suffix;
-  Markdown links relative to the note; all case-insensitive. A name that
-  matches several files, none of them beside the note or at the vault root,
-  is `ambiguous`. So `[[Home]]` in `Wiki1/Other.md` reaches `Wiki1/Home.md`
-  even when `Wiki2/Home.md` exists, and renaming that page rewrites the link
-  to the shortest name that reaches it from there (`[[Start]]`).
+- Links resolve as in Obsidian, all case-insensitive:
+  - `[[Name]]`: a file `Name` at the vault root, else in the linking note's
+    own folder, else anywhere in the vault;
+  - `[[./Name]]`, `[[../Folder/Name]]`: relative to the note's folder;
+  - `[[Folder/Name]]`: the vault path, else a path ending in it;
+  - Markdown links: relative to the note.
+
+  A name that matches several files, none at the root or beside the note, is
+  `ambiguous`. So `[[Page]]` in `Wiki1/Other.md` reaches `Wiki1/Page.md` even
+  when `Wiki2/Page.md` exists (but a root `Page.md` would win: write
+  `[[./Page]]` to mean the one beside the note). Renaming the page rewrites
+  the link to the shortest form that reaches it from there (`[[Start]]`); a
+  link written relative stays relative (`[[./Start]]`).
 - Backlinks are a plain query: `SELECT path FROM links WHERE resolved = 'X.md'`.
 
 ### Values and typing

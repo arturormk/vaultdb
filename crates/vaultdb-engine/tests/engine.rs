@@ -456,44 +456,67 @@ fn renaming_a_note_updates_every_link_in_one_change() {
     assert_eq!(at, [("Home.md", 8), ("Projects/Alpha Prime.md", 7)]);
 }
 
-/// Wikis in several folders with the same page names, linked by bare name:
-/// each link reaches the page beside it (as in Obsidian), for backlinks,
-/// vault_info and renames.
+/// Wikis in several folders with the same page names. As in Obsidian, a
+/// bare name reaches a file at the vault root first (the fixture has a
+/// `Home.md`), else the page beside the note; `./` reaches the page beside
+/// it. Backlinks and renames follow.
 #[test]
 fn same_page_names_in_several_folders() {
     let (t, mut v) = vault("wikis");
     for w in ["Wiki1", "Wiki2"] {
         v.create(&format!("{w}/Home.md"), "# Home\n").unwrap();
-        v.create(&format!("{w}/Other.md"), "Back to [[Home]].\n")
-            .unwrap();
+        v.create(&format!("{w}/Page.md"), "# Page\n").unwrap();
+        v.create(
+            &format!("{w}/Other.md"),
+            "[[Home]], [[./Home]], [[Page]].\n",
+        )
+        .unwrap();
     }
     v.create("Wiki2/Start.md", "# Start\n").unwrap();
-    assert_eq!(
+    let links = |v: &Vault| {
         rows(
-            &v,
-            "SELECT path, resolved, status FROM links WHERE path LIKE 'Wiki%' ORDER BY path"
-        ),
+            v,
+            "SELECT path, target, resolved FROM links WHERE path LIKE 'Wiki%' ORDER BY path, line, target",
+        )
+    };
+    assert_eq!(
+        links(&v),
         json!([
-            ["Wiki1/Other.md", "Wiki1/Home.md", "resolved"],
-            ["Wiki2/Other.md", "Wiki2/Home.md", "resolved"]
+            ["Wiki1/Other.md", "./Home", "Wiki1/Home.md"],
+            ["Wiki1/Other.md", "Home", "Home.md"],
+            ["Wiki1/Other.md", "Page", "Wiki1/Page.md"],
+            ["Wiki2/Other.md", "./Home", "Wiki2/Home.md"],
+            ["Wiki2/Other.md", "Home", "Home.md"],
+            ["Wiki2/Other.md", "Page", "Wiki2/Page.md"]
         ])
     );
     let opts = vaultdb_engine::MoveOptions::default();
-    let m = v
-        .move_path("Wiki1/Home.md", "Wiki1/Start.md", None, &opts)
-        .unwrap();
     // `Start` is in Wiki2 as well, but from Wiki1 the bare name reaches Wiki1's.
-    assert_eq!(read(&t, "Wiki1/Other.md"), "Back to [[Start]].\n");
-    assert_eq!(read(&t, "Wiki2/Other.md"), "Back to [[Home]].\n");
+    let m = v
+        .move_path("Wiki1/Page.md", "Wiki1/Start.md", None, &opts)
+        .unwrap();
+    assert_eq!(m.updated.len(), 1, "{:?}", m.updated);
+    let m = v
+        .move_path("Wiki1/Home.md", "Wiki1/Main.md", None, &opts)
+        .unwrap();
     assert_eq!(m.updated.len(), 1, "{:?}", m.updated);
     assert_eq!(
-        rows(
-            &v,
-            "SELECT path, resolved FROM links WHERE path LIKE 'Wiki%' ORDER BY path"
-        ),
+        read(&t, "Wiki1/Other.md"),
+        "[[Home]], [[./Main]], [[Start]].\n"
+    );
+    assert_eq!(
+        read(&t, "Wiki2/Other.md"),
+        "[[Home]], [[./Home]], [[Page]].\n"
+    );
+    assert_eq!(
+        links(&v),
         json!([
-            ["Wiki1/Other.md", "Wiki1/Start.md"],
-            ["Wiki2/Other.md", "Wiki2/Home.md"]
+            ["Wiki1/Other.md", "./Main", "Wiki1/Main.md"],
+            ["Wiki1/Other.md", "Home", "Home.md"],
+            ["Wiki1/Other.md", "Start", "Wiki1/Start.md"],
+            ["Wiki2/Other.md", "./Home", "Wiki2/Home.md"],
+            ["Wiki2/Other.md", "Home", "Home.md"],
+            ["Wiki2/Other.md", "Page", "Wiki2/Page.md"]
         ])
     );
 }
