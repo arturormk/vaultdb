@@ -36,7 +36,7 @@ If you only want a development build and no install, run
 Check the install:
 
 ```sh
-vaultdb --version           # vaultdb 1.0.0-rc1
+vaultdb --version           # vaultdb 1.1.0-rc1
 ```
 
 If you see `command not found`, the install folder is not on your `PATH`.

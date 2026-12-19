@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-VaultDB is at a release candidate (1.0.0-rc1). Only the `main` branch is
+VaultDB is at a release candidate (1.1.0-rc1). Only the `main` branch is
 supported. It has had no independent security audit.
 
 ## Reporting a vulnerability

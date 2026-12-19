@@ -1,6 +1,6 @@
 [package]
 name = "vaultdb-write"
-version = "1.0.0-rc1"
+version = "1.1.0-rc1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -11,5 +11,5 @@ description = "VaultDB writes (D4): verified single-file replacement, no-replace
 blake3 = "1"
 libc = "0.2.191"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-vaultdb-core = { version = "1.0.0-rc1", path = "../vaultdb-core" }
-vaultdb-frontmatter = { version = "1.0.0-rc1", path = "../vaultdb-frontmatter" }
+vaultdb-core = { version = "1.1.0-rc1", path = "../vaultdb-core" }
+vaultdb-frontmatter = { version = "1.1.0-rc1", path = "../vaultdb-frontmatter" }

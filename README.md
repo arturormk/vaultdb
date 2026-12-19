@@ -37,9 +37,9 @@ What it does:
 > [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md); decisions are logged in
 > [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md) §6.
 >
-> The current version is **1.0.0-rc1**, a release candidate: the JSON API,
-> MCP tools and query relations are meant to be what 1.0 ships, but may
-> still change before then.
+> The current version is **1.1.0-rc1**, a release candidate: the JSON API,
+> MCP tools and query relations are meant to be what the first 1.x release
+> ships, but may still change before then.
 
 ## Contents
 

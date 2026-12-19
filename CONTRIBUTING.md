@@ -1,6 +1,6 @@
 # Contributing
 
-VaultDB is at a release candidate (1.0.0-rc1). Issues and pull requests are
+VaultDB is at a release candidate (1.1.0-rc1). Issues and pull requests are
 welcome; for anything larger than a fix, open an issue to discuss it first.
 
 Security problems go through [SECURITY.md](SECURITY.md), never a public

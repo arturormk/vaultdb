@@ -126,7 +126,7 @@ Start it and check it answers:
 ```sh
 systemctl enable --now sideband-vaultdb@myproject
 sudo -u sideband sh -c 'curl -s localhost:8765/api -H "Authorization: Bearer $(cat /srv/sideband/myproject/.vaultdb/server.token)"'
-# {"version":"1.0.0-rc1","operations":[...], ...}
+# {"version":"1.1.0-rc1","operations":[...], ...}
 ```
 
 On its first start VaultDB creates `.vaultdb/` and indexes the vault. A large vault takes a
