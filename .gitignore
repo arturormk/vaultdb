@@ -40,3 +40,6 @@ __pycache__/
 
 # Judged queries for a private vault (they would reveal its contents)
 tools/fts-lab/queries/test-vault.tsv
+
+# Private working material (article briefs, notes); never committed
+/__stuff/
