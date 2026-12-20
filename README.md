@@ -37,9 +37,9 @@ What it does:
 > [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md); decisions are logged in
 > [`docs/BLUEPRINT_REQUIREMENTS.md`](docs/BLUEPRINT_REQUIREMENTS.md) §6.
 >
-> The current version is **1.1.0-rc1**, a release candidate: the JSON API,
-> MCP tools and query relations are meant to be what the first 1.x release
-> ships, but may still change before then.
+> The current version is **1.1.0**, the first release. Within 1.x, the JSON
+> API, MCP tools and query relations change by additions only (D30); see
+> [CHANGELOG.md](CHANGELOG.md).
 
 ## Contents
 
@@ -58,18 +58,32 @@ What it does:
 
 ## Install
 
-You need Rust 1.91 or newer ([rustup](https://rustup.rs)). SQLite is bundled,
-so there is nothing else to install.
+**Packages.** Each [release](https://github.com/arturormk/vaultdb/releases)
+has `.deb` and `.rpm` packages for x86_64 and arm64. They install
+`/usr/bin/vaultdb` and need glibc 2.34 or newer (Debian 12, Ubuntu 22.04,
+RHEL/AlmaLinux/Rocky 9, Fedora, or newer):
+
+```sh
+sudo apt install ./vaultdb_1.1.0-1_amd64.deb      # Debian, Ubuntu
+sudo dnf install ./vaultdb-1.1.0-1.x86_64.rpm     # RHEL and rebuilds, Fedora
+```
+
+**From source.** You need Rust 1.91 or newer ([rustup](https://rustup.rs)).
+SQLite is bundled, so there is nothing else to install.
 
 ```sh
 git clone https://github.com/arturormk/vaultdb.git && cd vaultdb
 ./quickstart.sh release     # builds, then offers to install `vaultdb`
 ./quickstart.sh debug       # a debug build in target/debug, nothing installed
+./quickstart.sh deb         # a .deb package in target/debian (needs cargo-deb)
+./quickstart.sh rpm         # an .rpm package in target/generate-rpm (needs cargo-generate-rpm)
 ```
 
 `quickstart.sh` checks your Rust version first. It installs into
 `~/.cargo/bin`, or `~/.local/bin` if that folder does not exist. Set
-`INSTALL_DIR` to install somewhere else. Or use cargo directly:
+`INSTALL_DIR` to install somewhere else. For `deb` and `rpm` it offers to
+install the packaging tool if it is missing; a package built this way needs
+the glibc of the machine that built it, or newer. Or use cargo directly:
 
 ```sh
 cargo install --path crates/vaultdb-cli     # installs `vaultdb` into ~/.cargo/bin

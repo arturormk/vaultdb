@@ -74,7 +74,21 @@ another user with a way to fetch it (below).
 ### Build and install
 
 VaultDB is a single Rust binary, with rustls and bundled SQLite: the server needs no OpenSSL
-or SQLite libraries. Build it with Rust ≥ 1.91 on the server, or on a Linux machine with the
+or SQLite libraries.
+
+**From a package.** Each [release](https://github.com/arturormk/vaultdb/releases) has `.deb`
+and `.rpm` packages for x86_64 and arm64, built against glibc 2.34 (Debian 12, Ubuntu 22.04,
+RHEL 9 and its rebuilds, or newer). Check the download against the release's `SHA256SUMS`:
+
+```sh
+apt install ./vaultdb_1.1.0-1_amd64.deb        # or: dnf install ./vaultdb-1.1.0-1.x86_64.rpm
+```
+
+The package installs **`/usr/bin/vaultdb`**, not `/usr/local/bin/vaultdb`: use that path in
+the unit's `ExecStart` below. It installs no service, user or vault; those stay the
+application's (here, Sideband's). Upgrades go through the package manager.
+
+**From source.** Build it with Rust ≥ 1.91 on the server, or on a Linux machine with the
 same architecture and a glibc no newer than the server's:
 
 ```sh
@@ -126,7 +140,7 @@ Start it and check it answers:
 ```sh
 systemctl enable --now sideband-vaultdb@myproject
 sudo -u sideband sh -c 'curl -s localhost:8765/api -H "Authorization: Bearer $(cat /srv/sideband/myproject/.vaultdb/server.token)"'
-# {"version":"1.1.0-rc1","operations":[...], ...}
+# {"version":"1.1.0","operations":[...], ...}
 ```
 
 On its first start VaultDB creates `.vaultdb/` and indexes the vault. A large vault takes a
@@ -226,7 +240,7 @@ token file, or reads it again after a 401, needs nothing else.
 | Task | How |
 |---|---|
 | Logs | `journalctl -u sideband-vaultdb@$P` |
-| Upgrade | Install the new binary, then `systemctl restart 'sideband-vaultdb@*'`. The application should check the version in `GET /api` [Sideband accepts `1.*`]. The index is rebuilt by itself if its schema changed. |
+| Upgrade | Install the new binary (or package), then `systemctl restart 'sideband-vaultdb@*'`. The application should check the version in `GET /api` [Sideband accepts `1.*`]. The index is rebuilt by itself if its schema changed. |
 | Rebuild the index | `sudo -u sideband vaultdb -C <vault> index --rebuild`, while serving: the new index is built beside the old one and copied in. |
 | Stop a vault | `systemctl stop sideband-vaultdb@$P`. The vault stays a plain folder. |
 

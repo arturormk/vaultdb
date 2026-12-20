@@ -33,10 +33,18 @@ INSTALL_DIR=/opt/bin ./quickstart.sh release
 If you only want a development build and no install, run
 `./quickstart.sh debug`. It builds `target/debug/vaultdb`.
 
+To install it as a system package instead, download the `.deb` or `.rpm` for
+your machine from the [releases](https://github.com/arturormk/vaultdb/releases)
+and install it with `sudo apt install ./vaultdb_*.deb` or
+`sudo dnf install ./vaultdb-*.rpm`. Or build the package yourself with
+`./quickstart.sh deb` or `./quickstart.sh rpm`: the script offers to install
+`cargo-deb` or `cargo-generate-rpm` if it is missing, and prints the package's
+path.
+
 Check the install:
 
 ```sh
-vaultdb --version           # vaultdb 1.1.0-rc1
+vaultdb --version           # vaultdb 1.1.0
 ```
 
 If you see `command not found`, the install folder is not on your `PATH`.

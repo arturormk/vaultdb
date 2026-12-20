@@ -21,3 +21,9 @@ miniz_oxide = { opt-level = 3 }
 image-webp = { opt-level = 3 }
 gif = { opt-level = 3 }
 moxcms = { opt-level = 3 }
+
+# The binary in the .deb and .rpm packages (D43): a release build without
+# symbols. `cargo build --profile dist -p vaultdb-cli` builds target/dist/vaultdb.
+[profile.dist]
+inherits = "release"
+strip = true

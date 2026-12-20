@@ -1,6 +1,6 @@
 [package]
 name = "vaultdb-cli"
-version = "1.1.0-rc1"
+version = "1.1.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -14,12 +14,56 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
-vaultdb-engine = { version = "1.1.0-rc1", path = "../vaultdb-engine" }
-vaultdb-server = { version = "1.1.0-rc1", path = "../vaultdb-server" }
+vaultdb-engine = { version = "1.1.0", path = "../vaultdb-engine" }
+vaultdb-server = { version = "1.1.0", path = "../vaultdb-server" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
-vaultdb-write = { version = "1.1.0-rc1", path = "../vaultdb-write" }
+vaultdb-write = { version = "1.1.0", path = "../vaultdb-write" }
 
 [dev-dependencies]
 base64 = "0.23.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+
+# Linux packages (D43), from the stripped `dist` build (target/dist/vaultdb;
+# both tools map `target/release/` in the assets to the profile given):
+#   cargo build --profile dist -p vaultdb-cli
+#   cargo deb -p vaultdb-cli --profile dist --no-build
+#   cargo generate-rpm -p crates/vaultdb-cli --profile dist
+# Built by `./quickstart.sh deb|rpm` and, for each `v*` tag, by
+# .github/workflows/release.yml.
+[package.metadata.deb]
+name = "vaultdb"
+maintainer = "Arturo R Montesinos <1165943+arturormk@users.noreply.github.com>"
+copyright = "VaultDB contributors"
+license-file = ["../../LICENSE-MIT", "0"]
+section = "database"
+priority = "optional"
+extended-description = """\
+VaultDB turns a folder of Markdown notes (an Obsidian-compatible vault) into a \
+database you can query with SQL, search and safely edit, from the command line, \
+from programs (a JSON API) and from AI agents (MCP). The Markdown files stay the \
+only source of truth; the index in .vaultdb/ inside the vault is derived and \
+rebuildable."""
+assets = [
+    ["target/release/vaultdb", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/vaultdb/", "644"],
+    ["../../QUICKSTART.md", "usr/share/doc/vaultdb/", "644"],
+    ["../../docs/JSON-API.md", "usr/share/doc/vaultdb/", "644"],
+    ["../../docs/DEPLOYMENT.md", "usr/share/doc/vaultdb/", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/vaultdb/", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/vaultdb/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "vaultdb"
+summary = "Query, search and safely edit a folder of Markdown notes"
+url = "https://github.com/arturormk/vaultdb"
+assets = [
+    { source = "target/release/vaultdb", dest = "/usr/bin/vaultdb", mode = "755" },
+    { source = "../../README.md", dest = "/usr/share/doc/vaultdb/README.md", mode = "644", doc = true },
+    { source = "../../QUICKSTART.md", dest = "/usr/share/doc/vaultdb/QUICKSTART.md", mode = "644", doc = true },
+    { source = "../../docs/JSON-API.md", dest = "/usr/share/doc/vaultdb/JSON-API.md", mode = "644", doc = true },
+    { source = "../../docs/DEPLOYMENT.md", dest = "/usr/share/doc/vaultdb/DEPLOYMENT.md", mode = "644", doc = true },
+    { source = "../../LICENSE-MIT", dest = "/usr/share/licenses/vaultdb/LICENSE-MIT", mode = "644", doc = true },
+    { source = "../../LICENSE-APACHE", dest = "/usr/share/licenses/vaultdb/LICENSE-APACHE", mode = "644", doc = true },
+]

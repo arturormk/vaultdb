@@ -1,0 +1,161 @@
+name: Release
+
+# On a `v*` tag: build vaultdb for x86_64 and arm64, package it as .deb and
+# .rpm, install each package on clean distributions, then publish a GitHub
+# release with the packages and their checksums (D43). Run by hand
+# (workflow_dispatch) it does everything but the release, and leaves the
+# packages as workflow artifacts.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # A package needs the glibc it was built against, or newer. AlmaLinux 9
+    # has glibc 2.34, so the packages run on RHEL 9 and its rebuilds, Debian 12,
+    # Ubuntu 22.04, Fedora, and anything newer.
+    container: almalinux:9
+    steps:
+      - name: Build tools
+        run: dnf install -y -q gcc git
+      - uses: actions/checkout@v7
+      - name: Version matches the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/vaultdb-cli/Cargo.toml | head -n1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the crate version $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --locked --profile dist -p vaultdb-cli
+      - name: Check
+        run: target/dist/vaultdb --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: target/dist/vaultdb
+          if-no-files-found: error
+
+  package:
+    name: Package (${{ matrix.arch }})
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - uses: actions/download-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: target/dist
+      - name: Package
+        run: |
+          chmod 755 target/dist/vaultdb
+          # dpkg-shlibdeps reads the glibc the binary needs (2.34) into Depends.
+          cargo deb -p vaultdb-cli --profile dist --no-build --no-strip
+          cargo generate-rpm -p crates/vaultdb-cli --profile dist
+          mkdir dist
+          mv target/debian/*.deb target/generate-rpm/*.rpm dist/
+          ls -l dist
+          dpkg-deb --info dist/*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  install-test:
+    name: Install on ${{ matrix.image }} (${{ matrix.arch }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        image: ["ubuntu:22.04", "debian:12", "almalinux:9", "fedora:latest"]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist
+      - name: Install and run
+        run: |
+          case "${{ matrix.image }}" in
+            ubuntu* | debian*) install='apt-get update -qq && apt-get install -y -qq /dist/*.deb' ;;
+            *) install='dnf install -y -q /dist/*.rpm' ;;
+          esac
+          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" sh -euc "
+            $install
+            vaultdb --version
+            mkdir /v
+            printf -- '---\ntype: project\n---\n# Alpha\n\nBudget review.\n' > /v/Alpha.md
+            vaultdb -C /v index
+            vaultdb -C /v query \"SELECT path FROM documents WHERE type = 'project'\" | grep -q Alpha.md
+            vaultdb -C /v search budget | grep -q Alpha.md
+            echo ok
+          "
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install-test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          cd ..
+          # The release notes are this version's section of CHANGELOG.md.
+          version=${GITHUB_REF_NAME#v}
+          awk -v v="$version" '
+            /^## / { on = ($2 == v) ; next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          prerelease=()
+          case "$version" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "VaultDB $version" --notes-file notes.md --verify-tag "${prerelease[@]}"

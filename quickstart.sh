@@ -1,25 +1,34 @@
 #!/usr/bin/env bash
-# Build the `vaultdb` binary and, for a release build, offer to install it.
+# Build the `vaultdb` binary and, for a release build, offer to install it,
+# or build a Linux package of it.
 #
 #   ./quickstart.sh debug     # target/debug/vaultdb, for development
 #   ./quickstart.sh release   # target/release/vaultdb, then offer to install it
+#   ./quickstart.sh deb       # target/debian/vaultdb_<version>-1_<arch>.deb
+#   ./quickstart.sh rpm       # target/generate-rpm/vaultdb-<version>-1.<arch>.rpm
 #
 # The install copies the binary into $INSTALL_DIR: by default ~/.cargo/bin if
 # it exists, otherwise ~/.local/bin. Override it with INSTALL_DIR=/some/dir.
+#
+# The packages need cargo-deb or cargo-generate-rpm; the script offers to
+# install the one that is missing. A package requires the glibc of the machine
+# that built it, or newer.
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 debug|release" >&2
+    echo "usage: $0 debug|release|deb|rpm" >&2
     exit 2
 }
 
 [[ $# -eq 1 ]] || usage
-profile=$1
-case $profile in
-    debug) flags=() ;;
-    release) flags=(--release) ;;
+mode=$1
+case $mode in
+    debug) profile=debug flags=() ;;
+    release) profile=release flags=(--release) ;;
+    # The packages hold a release build without symbols (the `dist` profile).
+    deb | rpm) profile=dist flags=(--profile dist) ;;
     -h | --help)
-        sed -n '2,8s/^# \{0,1\}//p' "$0"
+        sed -n '2,16s/^# \{0,1\}//p' "$0"
         exit 0
         ;;
     *) usage ;;
@@ -40,10 +49,50 @@ if [[ $(printf '%s\n%s\n' "$need" "$have" | sort -V | head -n1) != "$need" ]]; t
     exit 1
 fi
 
+# The packaging tool, before the long build.
+case $mode in
+    deb) tool=cargo-deb ;;
+    rpm) tool=cargo-generate-rpm ;;
+    *) tool= ;;
+esac
+if [[ -n $tool ]] && ! command -v "$tool" >/dev/null; then
+    if [[ ! -t 0 ]]; then
+        echo "error: $tool not found. Install it with: cargo install --locked $tool" >&2
+        exit 1
+    fi
+    read -r -p "$tool is needed to build the package. Install it with cargo? [y/N] " answer
+    case $answer in
+        [yY] | [yY][eE][sS]) cargo install --locked "$tool" ;;
+        *)
+            echo "Not building. Install it with: cargo install --locked $tool" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 echo "==> Building vaultdb ($profile)"
 cargo build "${flags[@]}" -p vaultdb-cli
 bin=$PWD/target/$profile/vaultdb
 echo "==> Built $("$bin" --version): $bin"
+
+if [[ $mode == deb ]]; then
+    echo "==> Packaging"
+    pkg=$(cargo deb -p vaultdb-cli --profile dist --no-build | tail -n1)
+    echo "==> Built $pkg"
+    echo
+    echo "Install it:  sudo apt install $pkg"
+    exit 0
+fi
+if [[ $mode == rpm ]]; then
+    echo "==> Packaging"
+    version=$("$bin" --version | awk '{print $2}')
+    cargo generate-rpm -p crates/vaultdb-cli --profile dist
+    pkg=$PWD/target/generate-rpm/vaultdb-$version-1.$(uname -m).rpm
+    echo "==> Built $pkg"
+    echo
+    echo "Install it:  sudo dnf install $pkg"
+    exit 0
+fi
 
 if [[ $profile != release ]]; then
     echo

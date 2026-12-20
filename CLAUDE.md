@@ -3,7 +3,7 @@
 Filesystem-native, Markdown-backed database service over an Obsidian-compatible vault.
 Core principle: **the vault is the database; everything else is derived infrastructure.**
 
-Project status: spikes done; MVP slice built: index, query, search, verified writes, watcher, `vaultdb serve` (MCP + JSON API). The proposed stack is a Rust core
+Project status: version 1.1.0 released (D43; additions only within 1.x, D30); MVP slice built: index, query, search, verified writes, watcher, `vaultdb serve` (MCP + JSON API). The proposed stack is a Rust core
 (`docs/CHOOSING-TECH-STACK.md`); see open decisions in `docs/BLUEPRINT_REQUIREMENTS.md` §5.
 
 ## Design documents
@@ -110,6 +110,11 @@ Cargo workspace (Rust 2024 edition, MSRV 1.91):
   to a temp folder before indexing, so no `.vaultdb/` is written into them.
 
 Commands: `cargo test`, `cargo clippy --all-targets`, `cargo fmt`.
+Packages: `./quickstart.sh deb|rpm` (cargo-deb / cargo-generate-rpm, metadata in
+`crates/vaultdb-cli/Cargo.toml`, `dist` profile). Releasing: bump `crates/*` and
+`Cargo.lock` together, add the version's section to `CHANGELOG.md`, then push a
+`vX.Y.Z` tag; `.github/workflows/release.yml` builds, install-tests and publishes
+the `.deb`/`.rpm` (D43).
 Python helpers run with `uv run --no-project --with <deps> python -I <script>`.
 
 `__test_vault/` is a local copy of a real Obsidian vault (git-ignored, never committed).
