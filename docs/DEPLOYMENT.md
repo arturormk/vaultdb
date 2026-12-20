@@ -84,9 +84,11 @@ RHEL 9 and its rebuilds, or newer). Check the download against the release's `SH
 apt install ./vaultdb_1.1.0-1_amd64.deb        # or: dnf install ./vaultdb-1.1.0-1.x86_64.rpm
 ```
 
-The package installs **`/usr/bin/vaultdb`**, not `/usr/local/bin/vaultdb`: use that path in
-the unit's `ExecStart` below. It installs no service, user or vault; those stay the
-application's (here, Sideband's). Upgrades go through the package manager.
+The package installs **`/usr/bin/vaultdb`**; a build from source is usually installed in
+`/usr/local/bin/`. The unit below runs `vaultdb` by its bare name, which systemd looks up in
+`/usr/local/bin` and then `/usr/bin`, so it works with either. The package installs no
+service, user or vault; those stay the application's (here, Sideband's). Upgrades go through
+the package manager.
 
 **From source.** Build it with Rust ≥ 1.91 on the server, or on a Linux machine with the
 same architecture and a glibc no newer than the server's:
@@ -108,7 +110,7 @@ is `deploy/systemd/sideband-vaultdb@.service`; its essentials:
 User=sideband
 Group=sideband
 EnvironmentFile=/etc/sideband/%i.env              # VAULTDB_PORT=8765
-ExecStart=/usr/local/bin/vaultdb -C /srv/sideband/%i serve --port ${VAULTDB_PORT}
+ExecStart=vaultdb -C /srv/sideband/%i serve --port ${VAULTDB_PORT}
 Restart=on-failure
 UMask=0077
 ProtectSystem=strict
