@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "VaultDB's derived index: SQLite tables, full-text search and VaultDB SQL, rebuilt from the vault."
 
 [dependencies]
-frostem = { version = "1.20260821.8", default-features = false, features = ["english", "spanish"] }
+frostem = { version = "2.20261213.2", default-features = false, features = ["english", "spanish"] }
 libc = "0.2.191"
 rusqlite = { version = "0.44.0", features = ["backup", "bundled", "functions"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
