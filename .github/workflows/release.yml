@@ -49,7 +49,7 @@ jobs:
         run: cargo build --locked --profile dist -p vaultdb-cli
       - name: Check
         run: target/dist/vaultdb --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.arch }}
           path: target/dist/vaultdb
@@ -72,7 +72,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-generate-rpm
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: binary-${{ matrix.arch }}
           path: target/dist
@@ -86,7 +86,7 @@ jobs:
           mv target/debian/*.deb target/generate-rpm/*.rpm dist/
           ls -l dist
           dpkg-deb --info dist/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.arch }}
           path: dist/*
@@ -102,7 +102,7 @@ jobs:
         image: ["ubuntu:22.04", "debian:12", "almalinux:9", "fedora:latest"]
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: packages-${{ matrix.arch }}
           path: dist
@@ -132,7 +132,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: packages-*
           path: dist
